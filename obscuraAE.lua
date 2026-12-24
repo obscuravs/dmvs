@@ -142,6 +142,144 @@ end
 developer(0, "7.dui", "Developer Obscura ae", "https://raw.githubusercontent.com/obscuravs/Window/refs/heads/main/fondo.png")
 developer(0.5, "sanoxx", "Fundador de obscura ae", "https://raw.githubusercontent.com/obscuravs/Window/refs/heads/main/Fondo2.png")
 
+
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+
+local Cheats = Window:Tab({ Title = "Cheats", Icon = "shield" })
+local PlayerTab = Cheats:SubTab("Player")
+
+PlayerTab:Section({ Title = "Movement", Icon = "move" })
+
+local jumpPower = 45
+local jumpSmooth = 14
+local jumpRequested = false
+local verticalVelocity = 0
+local jumpMovementConnection
+local jumpRequestConnection
+
+local function getCharacterParts()
+	local character = player.Character
+	if not character then return nil, nil end
+	return character:FindFirstChildOfClass("Humanoid"), character:FindFirstChild("HumanoidRootPart")
+end
+
+local function stopInfiniteJump()
+	if jumpMovementConnection then
+		jumpMovementConnection:Disconnect()
+		jumpMovementConnection = nil
+	end
+	if jumpRequestConnection then
+		jumpRequestConnection:Disconnect()
+		jumpRequestConnection = nil
+	end
+	jumpRequested = false
+	verticalVelocity = 0
+end
+
+local function setInfiniteJump(enabled)
+	stopInfiniteJump()
+	if not enabled then return end
+
+	jumpRequestConnection = UserInputService.JumpRequest:Connect(function()
+		jumpRequested = true
+	end)
+
+	jumpMovementConnection = RunService.Stepped:Connect(function(_, dt)
+		local humanoid, root = getCharacterParts()
+		if not humanoid or not root or humanoid.Health <= 0 then return end
+
+		local holdingJump = UserInputService:IsKeyDown(Enum.KeyCode.Space) or humanoid.Jump
+		if jumpRequested and not holdingJump then
+			jumpRequested = false
+		end
+
+		local target = jumpRequested and jumpPower or 0
+		verticalVelocity += (target - verticalVelocity) * (1 - math.exp(-jumpSmooth * dt))
+
+		if verticalVelocity > 0.5 then
+			root.CFrame += Vector3.new(0, verticalVelocity * dt, 0)
+			local velocity = root.AssemblyLinearVelocity
+			if velocity.Y < 0 then
+				root.AssemblyLinearVelocity = Vector3.new(velocity.X, 0, velocity.Z)
+			end
+		end
+	end)
+end
+
+player.CharacterAdded:Connect(function()
+	jumpRequested = false
+	verticalVelocity = 0
+end)
+
+PlayerTab:Toggle({
+	Title = "Infinite Jump",
+	Desc = "Mantiene el impulso vertical al solicitar saltos.",
+	Value = false,
+	Callback = setInfiniteJump,
+})
+
+PlayerTab:Section({ Title = "Collision", Icon = "shield" })
+
+local noclipEnabled = false
+local savedCollisions = {}
+
+local function restoreCollisions()
+	for part, value in pairs(savedCollisions) do
+		if part and part.Parent then
+			pcall(function()
+				part.CanCollide = value
+			end)
+		end
+	end
+	table.clear(savedCollisions)
+end
+
+local function applyNoclip(character)
+	if not character then return end
+	for _, descendant in ipairs(character:GetDescendants()) do
+		if descendant:IsA("BasePart") then
+			if savedCollisions[descendant] == nil then
+				savedCollisions[descendant] = descendant.CanCollide
+			end
+			descendant.CanCollide = false
+		end
+	end
+end
+
+local function setNoclip(enabled)
+	noclipEnabled = enabled == true
+	if not noclipEnabled then
+		restoreCollisions()
+		return
+	end
+	if player.Character then
+		applyNoclip(player.Character)
+	end
+end
+
+RunService.Heartbeat:Connect(function()
+	if noclipEnabled and player.Character then
+		applyNoclip(player.Character)
+	end
+end)
+
+player.CharacterRemoving:Connect(restoreCollisions)
+
+player.CharacterAdded:Connect(function(character)
+	if noclipEnabled then
+		task.wait(0.3)
+		applyNoclip(character)
+	end
+end)
+
+PlayerTab:Toggle({
+	Title = "Noclip",
+	Desc = "Desactiva las colisiones del personaje mientras está activo.",
+	Value = false,
+	Callback = setNoclip,
+})
+
 task.spawn(function()
 	local ok, info = pcall(MarketplaceService.GetProductInfo, MarketplaceService, game.PlaceId)
 	gameName:SetText(ok and info.Name or "Not available")
