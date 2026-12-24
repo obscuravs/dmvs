@@ -214,7 +214,6 @@ end)
 
 PlayerTab:Toggle({
 	Title = "Infinite Jump",
-	Desc = "Mantiene el impulso vertical al solicitar saltos.",
 	Value = false,
 	Callback = setInfiniteJump,
 })
@@ -275,7 +274,6 @@ end)
 
 PlayerTab:Toggle({
 	Title = "Noclip",
-	Desc = "Desactiva las colisiones del personaje mientras está activo.",
 	Value = false,
 	Callback = setNoclip,
 })
