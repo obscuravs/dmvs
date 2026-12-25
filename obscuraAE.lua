@@ -252,7 +252,7 @@ local function developer(side, name, role, url)
 end
 
 developer(0, "7.dui", "Developer Obscura ae", "https://raw.githubusercontent.com/obscuravs/Window/refs/heads/main/fondo.png")
-developer(0.5, "sanoxx", "Fundador de obscura ae", "https://raw.githubusercontent.com/obscuravs/Window/refs/heads/main/Fondo2.png")
+developer(0.5, "sanoxx", "Fundador de obscura ae", "https://raw.githubusercontent.com/sanoxk/obscura-ae/refs/heads/main/file_00000000bbf891f58be5409df1498cd6.webp")
 
 local originals = setmetatable({}, { __mode = "k" })
 
