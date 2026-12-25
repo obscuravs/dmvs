@@ -1,5 +1,8 @@
 local Players = game:GetService("Players")
 local MarketplaceService = game:GetService("MarketplaceService")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local player = Players.LocalPlayer
 
 local LIB_URL = "https://raw.githubusercontent.com/obscuravs/Window/refs/heads/main/obscura.lua"
@@ -7,22 +10,127 @@ local LOGO_URL = "https://raw.githubusercontent.com/obscuravs/Window/refs/heads/
 local DISCORD_LINK = "https://discord.gg/3Eyam42gNQ"
 local DISCORD_IMAGE = "rbxthumb://type=Asset&id=114452675067716&w=420&h=420"
 
+local HITBOX_COLOR = Color3.fromRGB(18, 38, 105)
+local HITBOX_TRANSPARENCY = 0.6
+local ESP_FILL_COLOR = Color3.fromRGB(70, 110, 200)
+local ESP_OUTLINE_COLOR = Color3.fromRGB(135, 170, 240)
+local ESP_FILL_TRANSPARENCY = 0.75
+local ESP_OUTLINE_TRANSPARENCY = 0.2
+
 local source = game:HttpGet(LIB_URL)
 for spanish, english in pairs({
-	["Minimizar"] = "Minimize",
-	["Maximizar"] = "Maximize",
-	["Cerrar"] = "Close",
-	["Cancelar"] = "Cancel",
-	["¿Deseas cerrar la interfaz?"] = "Do you want to close the interface?",
-	["Amigos"] = "Friends",
-	["Seguidores"] = "Followers",
-	["Siguiendo"] = "Following",
+	["Minimizar"] = "Minimize", ["Maximizar"] = "Maximize", ["Cerrar"] = "Close",
+	["Cancelar"] = "Cancel", ["¿Deseas cerrar la interfaz?"] = "Do you want to close the interface?",
+	["Amigos"] = "Friends", ["Seguidores"] = "Followers", ["Siguiendo"] = "Following",
 	["No se pudo cargar"] = "Could not load",
 }) do
 	local pattern = ('"' .. spanish .. '"'):gsub("%p", "%%%0")
 	source = source:gsub(pattern, '"' .. english .. '"')
 end
 local Library = loadstring(source)()
+
+local Session = {}
+function Session.Connect(signal, callback)
+	return signal:Connect(callback)
+end
+function Session.Spawn(callback, ...)
+	return task.spawn(callback, ...)
+end
+
+local hitboxEnabled, hitboxInvisible, hitboxSize = false, false, 32.5
+
+local ADMIN_NAMES = { lobos2346 = true }
+local rosterSnapshot, rosterInGame, rosterTime = {}, false, -math.huge
+
+local function refreshRoster()
+	if os.clock() - rosterTime < 0.2 then
+		return rosterSnapshot
+	end
+	rosterTime = os.clock()
+	local gui = player:FindFirstChild("PlayerGui")
+	local main = gui and gui:FindFirstChild("Main")
+	local frame = main and main:FindFirstChild("MainGameFrame")
+	local score = frame and frame:FindFirstChild("IngameScore")
+	local snapshot = {}
+	for folderName, team in pairs({ TeamRed = "Red", TeamBlue = "Blue" }) do
+		local folder = score and score:FindFirstChild(folderName)
+		if folder then
+			for _, entry in ipairs(folder:GetChildren()) do
+				if entry:IsA("GuiObject") then
+					snapshot[string.lower(entry.Name)] = team
+				end
+			end
+		end
+	end
+	rosterSnapshot = snapshot
+	rosterInGame = snapshot[string.lower(player.Name)] ~= nil
+	return snapshot
+end
+
+local function isInSameGame(other)
+	local roster = refreshRoster()
+	if not rosterInGame or not roster[string.lower(other.Name)] then
+		return false
+	end
+	local myGame, theirGame = player:GetAttribute("Game"), other:GetAttribute("Game")
+	if theirGame ~= nil and theirGame ~= "" and myGame ~= theirGame then
+		return false
+	end
+	local myMatch, theirMatch = player:GetAttribute("MatchId"), other:GetAttribute("MatchId")
+	if myMatch ~= nil and myMatch ~= "" and theirMatch ~= nil and theirMatch ~= "" and myMatch ~= theirMatch then
+		return false
+	end
+	return true
+end
+
+local function resolveTeam(target)
+	local roster = refreshRoster()
+	local team = roster[string.lower(target.Name)] or roster[string.lower(target.DisplayName)]
+	if team then return team end
+	local attribute = target:GetAttribute("Team") or target:GetAttribute("team")
+	if attribute ~= nil and tostring(attribute) ~= "" then
+		return tostring(attribute)
+	end
+	if target.Team then return target.Team.Name end
+	local color = target.TeamColor
+	if color and color.Name ~= "White" and color.Name ~= "Medium stone grey" then
+		return "Color:" .. color.Name
+	end
+	return nil
+end
+
+local function isTarget(other)
+	if not other or other == player or other.Parent ~= Players or not other.Character then
+		return false
+	end
+	if ADMIN_NAMES[string.lower(other.Name)] or not isInSameGame(other) then
+		return false
+	end
+	local humanoid = other.Character:FindFirstChildOfClass("Humanoid")
+	if not humanoid or humanoid.Health < 99 then
+		return false
+	end
+	local myTeam, theirTeam = resolveTeam(player), resolveTeam(other)
+	if myTeam ~= nil and theirTeam ~= nil then
+		return myTeam ~= theirTeam
+	end
+	return true
+end
+
+local function isTeammate(other)
+	local humanoid = other.Character and other.Character:FindFirstChildOfClass("Humanoid")
+	if not humanoid or humanoid.Health <= 0 or not isInSameGame(other) then
+		return false
+	end
+	local myTeam = resolveTeam(player)
+	return myTeam ~= nil and myTeam == resolveTeam(other)
+end
+
+local function isInMatch()
+	if not player.Character then return false end
+	refreshRoster()
+	return rosterInGame
+end
 
 local Window = Library:CreateWindow({
 	Author = "By 7.dui, sanoxx",
@@ -43,11 +151,21 @@ Library.LoadImageId(LOGO_URL, function()
 	end
 end)
 
-local Home = Window:Tab({ Title = "Home", Icon = "house" })
-local Profile = Home:SubTab("Profile")
+local MainTab = Window:Tab({ Title = "Main Combat", Icon = "swords" })
+local ExtraTab = Window:Tab({ Title = "Extra Scripts", Icon = "square-code" })
+local CreatorsTab = Window:Tab({ Title = "Creators", Icon = "crown" })
+
+local Profile = MainTab:SubTab("Home")
+local Esp = MainTab:SubTab("Visual")
+local Hitbox = MainTab:SubTab("Hitbox")
+local Invisible = MainTab:SubTab("Invisible")
+local Movement = MainTab:SubTab("Cheats")
+local Developers = CreatorsTab:SubTab("View Creators")
+local Graphics = ExtraTab:SubTab("Graphics")
 
 Profile:Section({ Title = "Information", Icon = "user" })
-
+local GAME_IMAGE = "rbxthumb://type=GameIcon&id=" .. game.GameId .. "&w=420&h=420"
+Profile:Image({ Image = GAME_IMAGE, AspectRatio = 3 })
 local gameName = Profile:Note({ Title = "Game Name", Text = "Loading..." })
 Profile:Label({ Title = "Place ID", Value = tostring(game.PlaceId) })
 local playerCount = Profile:Label({ Title = "Players", Value = "..." })
@@ -59,21 +177,17 @@ pcall(function()
 	if name then executor = tostring(name) end
 end)
 Profile:Label({ Title = "Executor", Value = executor })
-
 local localTime = Profile:Label({ Title = "Local Time", Value = os.date("%I:%M:%S %p") })
 
 Profile:Section({ Title = "Discord", Icon = "message-circle" })
-
 Profile:Image({ Image = DISCORD_IMAGE, AspectRatio = 3 })
-
 for _, object in ipairs(Profile.scroll:GetDescendants()) do
-	if object:IsA("ImageLabel") and object.Image == DISCORD_IMAGE then
+	if object:IsA("ImageLabel") and (object.Image == DISCORD_IMAGE or object.Image == GAME_IMAGE) then
 		object.ScaleType = Enum.ScaleType.Fit
 		object.BackgroundColor3 = Color3.fromRGB(88, 101, 242)
 		object.BackgroundTransparency = 0
 	end
 end
-
 Profile:Button({
 	Title = "discord.gg/3Eyam42gNQ",
 	Text = "Copy",
@@ -89,9 +203,7 @@ Profile:Button({
 	end,
 })
 
-local Developers = Home:SubTab("Developers")
 local developersBody = Developers:Section({ Title = "Developers", Icon = "users" }):_body()
-
 local row = Instance.new("Frame")
 row.Size = UDim2.new(1, 0, 0, 172)
 row.BackgroundTransparency = 1
@@ -142,22 +254,266 @@ end
 developer(0, "7.dui", "Developer Obscura ae", "https://raw.githubusercontent.com/obscuravs/Window/refs/heads/main/fondo.png")
 developer(0.5, "sanoxx", "Fundador de obscura ae", "https://raw.githubusercontent.com/obscuravs/Window/refs/heads/main/Fondo2.png")
 
+local originals = setmetatable({}, { __mode = "k" })
 
-local RunService = game:GetService("RunService")
-local UserInputService = game:GetService("UserInputService")
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local function restoreHitbox(part)
+	local o = originals[part]
+	if not o then return end
+	originals[part] = nil
+	if part.Parent then
+		part.Size, part.Transparency, part.Color = o.Size, o.Transparency, o.Color
+		part.CanCollide, part.Massless = o.CanCollide, o.Massless
+	end
+end
 
-local Cheats = Window:Tab({ Title = "Cheats", Icon = "shield" })
-local PlayerTab = Cheats:SubTab("Player")
+local function clearHitboxes()
+	for part in pairs(originals) do
+		restoreHitbox(part)
+	end
+end
 
-PlayerTab:Section({ Title = "Movement", Icon = "move" })
+local function updateHitboxes()
+	if not hitboxEnabled or not isInMatch() then
+		clearHitboxes()
+		return
+	end
+	local size = Vector3.new(hitboxSize, hitboxSize, hitboxSize)
+	local transparency = hitboxInvisible and 1 or HITBOX_TRANSPARENCY
+	for _, other in ipairs(Players:GetPlayers()) do
+		if other ~= player then
+			local character = other.Character
+			local root = character and character:FindFirstChild("HumanoidRootPart")
+			if root then
+				if isTarget(other) then
+					originals[root] = originals[root] or {
+						Size = root.Size, Transparency = root.Transparency, Color = root.Color,
+						CanCollide = root.CanCollide, Massless = root.Massless,
+					}
+					root.Size, root.Transparency, root.Color = size, transparency, HITBOX_COLOR
+					root.CanCollide = false
+				else
+					restoreHitbox(root)
+				end
+			end
+		end
+	end
+end
 
-local jumpPower = 45
-local jumpSmooth = 14
-local jumpRequested = false
-local verticalVelocity = 0
-local jumpMovementConnection
-local jumpRequestConnection
+RunService.Stepped:Connect(function()
+	for part in pairs(originals) do
+		if part.Parent and part.CanCollide then
+			part.CanCollide = false
+		end
+	end
+end)
+
+Hitbox:Section({ Title = "Hitbox", Icon = "target" })
+Hitbox:Toggle({
+	Title = "Hitbox Expander",
+	Value = false,
+	Callback = function(value)
+		hitboxEnabled = value == true
+		if not hitboxEnabled then clearHitboxes() end
+	end,
+})
+Hitbox:Toggle({
+	Title = "Hitbox Invisible",
+	Value = false,
+	Callback = function(value)
+		hitboxInvisible = value == true
+	end,
+})
+Hitbox:Slider({
+	Title = "Hitbox Size",
+	Min = 1, Max = 40, Step = 0.5,
+	Value = hitboxSize,
+	Flag = "Hitbox/Tamano",
+	Callback = function(value)
+		hitboxSize = tonumber(value) or hitboxSize
+	end,
+})
+
+local TEAM_COLOR = Color3.fromRGB(0, 255, 90)
+local LINE_COLOR = Color3.fromRGB(135, 170, 240)
+local LINE_THICKNESS = 2
+
+local espGui = Instance.new("ScreenGui")
+espGui.Name = "ObscuraESP"
+espGui.IgnoreGuiInset = true
+espGui.ResetOnSpawn = false
+espGui.DisplayOrder = 998
+espGui.Parent = gethui and gethui() or game:GetService("CoreGui")
+
+local espStops = {}
+
+local function enemyTargets()
+	local list = {}
+	if isInMatch() then
+		for _, other in ipairs(Players:GetPlayers()) do
+			if isTarget(other) then list[other] = other.Character end
+		end
+	end
+	return list
+end
+
+local function teamTargets()
+	local list = {}
+	if isInMatch() then
+		for _, other in ipairs(Players:GetPlayers()) do
+			if other ~= player and isTeammate(other) then list[other] = other.Character end
+		end
+	end
+	return list
+end
+
+local function addEsp(title, getTargets, create, draw, destroy)
+	local objects, connection = {}, nil
+	local function clear()
+		for other, object in pairs(objects) do
+			destroy(object)
+			objects[other] = nil
+		end
+	end
+	local function stop()
+		if connection then
+			connection:Disconnect()
+			connection = nil
+		end
+		clear()
+	end
+	espStops[#espStops + 1] = stop
+	Esp:Toggle({
+		Title = title,
+		Value = false,
+		Callback = function(value)
+			stop()
+			if value ~= true then return end
+			connection = RunService.RenderStepped:Connect(function()
+				local targets = getTargets()
+				for other, object in pairs(objects) do
+					if not targets[other] then
+						destroy(object)
+						objects[other] = nil
+					end
+				end
+				for other, character in pairs(targets) do
+					objects[other] = objects[other] or create()
+					draw(objects[other], character)
+				end
+			end)
+		end,
+	})
+end
+
+local function newHighlight(fill, outline)
+	return function()
+		local highlight = Instance.new("Highlight")
+		highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+		highlight.FillColor = fill
+		highlight.OutlineColor = outline
+		highlight.FillTransparency = ESP_FILL_TRANSPARENCY
+		highlight.OutlineTransparency = ESP_OUTLINE_TRANSPARENCY
+		highlight.Parent = espGui
+		return highlight
+	end
+end
+local function drawHighlight(highlight, character)
+	highlight.Adornee = character
+end
+local function destroyHighlight(highlight)
+	highlight:Destroy()
+end
+
+local function newLines()
+	local folder = Instance.new("Folder")
+	folder.Parent = espGui
+	return { folder = folder, lines = {} }
+end
+local function destroyLines(object)
+	object.folder:Destroy()
+end
+local function hideLines(object)
+	for _, line in pairs(object.lines) do
+		line.Visible = false
+	end
+end
+local function setLine(object, key, from, to)
+	local camera = workspace.CurrentCamera
+	local a, b = camera:WorldToViewportPoint(from), camera:WorldToViewportPoint(to)
+	if a.Z <= 0 or b.Z <= 0 then return end
+	local line = object.lines[key]
+	if not line then
+		line = Instance.new("Frame")
+		line.AnchorPoint = Vector2.new(0.5, 0.5)
+		line.BorderSizePixel = 0
+		line.BackgroundColor3 = LINE_COLOR
+		local stroke = Instance.new("UIStroke")
+		stroke.Color = Color3.new(0, 0, 0)
+		stroke.Transparency = 0.5
+		stroke.Parent = line
+		line.Parent = object.folder
+		object.lines[key] = line
+	end
+	local start, finish = Vector2.new(a.X, a.Y), Vector2.new(b.X, b.Y)
+	local delta, middle = finish - start, (start + finish) / 2
+	line.Position = UDim2.fromOffset(middle.X, middle.Y)
+	line.Size = UDim2.fromOffset(delta.Magnitude, LINE_THICKNESS)
+	line.Rotation = math.deg(math.atan2(delta.Y, delta.X))
+	line.Visible = true
+end
+
+local BOX_EDGES = {
+	{ 1, 2 }, { 3, 4 }, { 5, 6 }, { 7, 8 }, { 1, 3 }, { 2, 4 },
+	{ 5, 7 }, { 6, 8 }, { 1, 5 }, { 2, 6 }, { 3, 7 }, { 4, 8 },
+}
+local BOX_SIZE, BOX_OFFSET = Vector3.new(4, 5.5, 2), Vector3.new(0, -0.25, 0)
+local function drawBox(object, character)
+	hideLines(object)
+	local root = character:FindFirstChild("HumanoidRootPart")
+	if not root then return end
+	local corners = {}
+	for x = -1, 1, 2 do
+		for y = -1, 1, 2 do
+			for z = -1, 1, 2 do
+				corners[#corners + 1] = root.CFrame:PointToWorldSpace(BOX_OFFSET + BOX_SIZE / 2 * Vector3.new(x, y, z))
+			end
+		end
+	end
+	for i, edge in ipairs(BOX_EDGES) do
+		setLine(object, i, corners[edge[1]], corners[edge[2]])
+	end
+end
+
+local R15_BONES = {
+	{ "Head", "UpperTorso" }, { "UpperTorso", "LowerTorso" },
+	{ "UpperTorso", "LeftUpperArm" }, { "LeftUpperArm", "LeftLowerArm" }, { "LeftLowerArm", "LeftHand" },
+	{ "UpperTorso", "RightUpperArm" }, { "RightUpperArm", "RightLowerArm" }, { "RightLowerArm", "RightHand" },
+	{ "LowerTorso", "LeftUpperLeg" }, { "LeftUpperLeg", "LeftLowerLeg" }, { "LeftLowerLeg", "LeftFoot" },
+	{ "LowerTorso", "RightUpperLeg" }, { "RightUpperLeg", "RightLowerLeg" }, { "RightLowerLeg", "RightFoot" },
+}
+local R6_BONES = {
+	{ "Head", "Torso" }, { "Torso", "Left Arm" }, { "Torso", "Right Arm" },
+	{ "Torso", "Left Leg" }, { "Torso", "Right Leg" },
+}
+local function drawSkeleton(object, character)
+	hideLines(object)
+	local bones = character:FindFirstChild("UpperTorso") and R15_BONES or R6_BONES
+	for i, bone in ipairs(bones) do
+		local a, b = character:FindFirstChild(bone[1]), character:FindFirstChild(bone[2])
+		if a and b then
+			setLine(object, i, a.Position, b.Position)
+		end
+	end
+end
+
+Esp:Section({ Title = "Enemy ESP", Icon = "eye" })
+addEsp("Enemy ESP", enemyTargets, newHighlight(ESP_FILL_COLOR, ESP_OUTLINE_COLOR), drawHighlight, destroyHighlight)
+addEsp("3D Box", enemyTargets, newLines, drawBox, destroyLines)
+addEsp("Skeleton", enemyTargets, newLines, drawSkeleton, destroyLines)
+Esp:Section({ Title = "Team ESP", Icon = "users" })
+addEsp("Teammate ESP", teamTargets, newHighlight(TEAM_COLOR, TEAM_COLOR), drawHighlight, destroyHighlight)
+
+local obscuraSetInvisibleWorker, obscuraInvisRestore
 
 local function getCharacterParts()
 	local character = player.Character
@@ -165,27 +521,19 @@ local function getCharacterParts()
 	return character:FindFirstChildOfClass("Humanoid"), character:FindFirstChild("HumanoidRootPart")
 end
 
-local function stopInfiniteJump()
-	if jumpMovementConnection then
-		jumpMovementConnection:Disconnect()
-		jumpMovementConnection = nil
-	end
-	if jumpRequestConnection then
-		jumpRequestConnection:Disconnect()
-		jumpRequestConnection = nil
-	end
-	jumpRequested = false
-	verticalVelocity = 0
-end
+local jumpPower, jumpSmooth = 45, 14
+local jumpRequested, verticalVelocity = false, 0
+local jumpMovementConnection, jumpRequestConnection
 
 local function setInfiniteJump(enabled)
-	stopInfiniteJump()
+	if jumpMovementConnection then jumpMovementConnection:Disconnect() jumpMovementConnection = nil end
+	if jumpRequestConnection then jumpRequestConnection:Disconnect() jumpRequestConnection = nil end
+	jumpRequested, verticalVelocity = false, 0
 	if not enabled then return end
 
 	jumpRequestConnection = UserInputService.JumpRequest:Connect(function()
 		jumpRequested = true
 	end)
-
 	jumpMovementConnection = RunService.Stepped:Connect(function(_, dt)
 		local humanoid, root = getCharacterParts()
 		if not humanoid or not root or humanoid.Health <= 0 then return end
@@ -209,1224 +557,547 @@ local function setInfiniteJump(enabled)
 end
 
 player.CharacterAdded:Connect(function()
-	jumpRequested = false
-	verticalVelocity = 0
+	jumpRequested, verticalVelocity = false, 0
 end)
 
-PlayerTab:Toggle({
-	Title = "Infinite Jump",
-	Value = false,
-	Callback = setInfiniteJump,
-})
+local SPEED, MAX_VALUE, MAX_DT, FIXED_DT = 28.7, 45, 0.1, 1 / 120
+local SPEED_ACCEL, SPEED_BRAKE, SPEED_DT = 16, 22, 1 / 350
+local speedConn, noclipStepConn, flyConn
+local speedVel = Vector3.zero
+local noclipSaved = setmetatable({}, { __mode = "k" })
+local wallParams = RaycastParams.new()
+wallParams.FilterType = Enum.RaycastFilterType.Exclude
+wallParams.RespectCanCollide = true
 
-PlayerTab:Section({ Title = "Collision", Icon = "shield" })
+local movementRemote
+task.spawn(function()
+	movementRemote = ReplicatedStorage:WaitForChild("MovementState", 3)
+end)
+local function notify(kind, on)
+	if movementRemote then
+		movementRemote:FireServer(kind, on)
+	end
+end
 
-local noclipEnabled = false
-local savedCollisions = {}
+local function makeAccumulator(fn, step)
+	step = step or FIXED_DT
+	local maxSteps = math.floor(MAX_DT / step) + 1
+	local acc = 0
+	return function(dt)
+		acc = math.min(acc + dt, MAX_DT)
+		local n = 0
+		while acc >= step and n < maxSteps do
+			acc = acc - step
+			n = n + 1
+			fn(step)
+		end
+	end
+end
 
-local function restoreCollisions()
-	for part, value in pairs(savedCollisions) do
-		if part and part.Parent then
+local function getChar()
+	local c = player.Character
+	if not c then
+		return
+	end
+
+	return c:FindFirstChildOfClass("Humanoid"), c:FindFirstChild("HumanoidRootPart")
+end
+
+local function getChar()
+	local c = player.Character
+	if not c then
+		return
+	end
+
+	return c:FindFirstChildOfClass("Humanoid"), c:FindFirstChild("HumanoidRootPart")
+end
+
+local function slideStep(root, step)
+	local len = step.Magnitude
+	if len < 0.0001 then
+		return step
+	end
+
+	wallParams.FilterDescendantsInstances = { root.Parent }
+	local hit = workspace:Raycast(root.Position, step.Unit * (len + 1.6), wallParams)
+	if hit and hit.Normal.Y < 0.7 then
+		local into = step:Dot(hit.Normal)
+		if into < 0 then
+			return step - hit.Normal * into
+		end
+	end
+
+	return step
+end
+
+local function SetSpeed(state)
+	if speedConn then
+		speedConn:Disconnect()
+		speedConn = nil
+	end
+
+	speedVel = Vector3.zero
+	if not state then
+		return
+	end
+
+	local tick = makeAccumulator(function(dt)
+		local hum, root = getChar()
+		if not hum or not root or hum.Health <= 0 or flyConn or hum.Sit then
+			speedVel = Vector3.zero
+			return
+		end
+
+		local extra = math.max(SPEED - hum.WalkSpeed, 0)
+		local target = hum.MoveDirection * extra
+		local moving = target.Magnitude > 0.01
+		local rate = moving and SPEED_ACCEL or SPEED_BRAKE
+		speedVel = speedVel:Lerp(target, 1 - math.exp(-rate * dt))
+		if speedVel.Magnitude < 0.05 then
+			if not moving then
+				speedVel = Vector3.zero
+			end
+
+			return
+		end
+
+		root.CFrame = root.CFrame + slideStep(root, speedVel * dt)
+	end, SPEED_DT)
+	speedConn = Session.Connect(RunService.Stepped, function(_, dt)
+		if obscuraInvisRestore then
+			obscuraInvisRestore()
+		end
+		tick(dt)
+	end)
+end
+
+local function restoreNoclipCollisions()
+	for part, value in pairs(noclipSaved) do
+		if part.Parent then
 			pcall(function()
 				part.CanCollide = value
 			end)
 		end
-	end
-	table.clear(savedCollisions)
-end
 
-local function applyNoclip(character)
-	if not character then return end
-	for _, descendant in ipairs(character:GetDescendants()) do
-		if descendant:IsA("BasePart") then
-			if savedCollisions[descendant] == nil then
-				savedCollisions[descendant] = descendant.CanCollide
-			end
-			descendant.CanCollide = false
-		end
+		noclipSaved[part] = nil
 	end
 end
 
-local function setNoclip(enabled)
-	noclipEnabled = enabled == true
-	if not noclipEnabled then
-		restoreCollisions()
+local function SetNoclip(state)
+	if noclipStepConn then
+		noclipStepConn:Disconnect()
+		noclipStepConn = nil
+	end
+
+	restoreNoclipCollisions()
+	if not state then
 		return
 	end
-	if player.Character then
-		applyNoclip(player.Character)
-	end
-end
 
-RunService.Heartbeat:Connect(function()
-	if noclipEnabled and player.Character then
-		applyNoclip(player.Character)
-	end
-end)
-
-player.CharacterRemoving:Connect(restoreCollisions)
-
-player.CharacterAdded:Connect(function(character)
-	if noclipEnabled then
-		task.wait(0.3)
-		applyNoclip(character)
-	end
-end)
-
-PlayerTab:Toggle({
-	Title = "Noclip",
-	Value = false,
-	Callback = setNoclip,
-})
-
-local uzRefreshTargetMonitor
-local uzStartHitboxWorker
-local equipGunEnabled = false
-local autoShootAgresivoEnabled = false
-local autoShootTargetPart = "Cabeza"
-local hitboxEnabled = false
-local hitboxInvisible = false
-local hitboxSize = 3.5
-local hitboxColor = Color3.fromRGB(255, 0, 0)
-
-local OWN = { [8991309227] = true, [2926076306] = true }
-local OWN_N = { elquakerjejeje = true, jonatobi123ml = true }
-local ADM_N = { lobos2346 = true }
-local cache = {}
-getgenv().UzStaff = function(pl)
-	if not pl then
-		return nil
-	end
-	local id = pl.UserId
-	local v = cache[id]
-	if v == nil then
-		local n = tostring(pl.Name):lower()
-		if OWN[id] or OWN_N[n] then
-			v = "owner"
-		elseif ADM_N[n] then
-			v = "admin"
-		else
-			v = false
-		end
-		cache[id] = v
-	end
-	return v or nil
-end
-
-local isEnemy, estaEnLobby, IsInMatchStrict
-local esEnemigoValido, esCuchillo, esPistola, obtenerPistola
-do
-	local playerGui = player:WaitForChild("PlayerGui")
-	local dmvsInvalidateRedirectSelection
-	local dmvsClearTargetParts
-	local function dmvsDisconnectConnectionList(list)
-		if not list then
+	local noclipCache, noclipCacheChar, noclipCacheTime = {}, nil, 0
+	noclipStepConn = Session.Connect(RunService.Stepped, function()
+		local char = player.Character
+		if not char then
 			return
 		end
-		for i = #list, 1, -1 do
-			local connection = list[i]
-			list[i] = nil
-			if connection and connection.Connected then
-				connection:Disconnect()
-			end
-		end
-	end
-	local dmvsIsInfectionMode
-	local function dmvsIsTargetAlive(target)
-		local character = target
-		if typeof(target) == "Instance" and target:IsA("Player") then
-			character = target.Character
-		end
-		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-		if not humanoid or humanoid.Health <= 0 then
-			return false
-		end
-		if dmvsIsInfectionMode and dmvsIsInfectionMode() then
-			return character:GetAttribute("InfectionDowned") ~= true
-		end
-		return humanoid.Health >= 99
-	end
-	local function dmvsGetInGameScoreboard()
-		local gui = player:FindFirstChild("PlayerGui")
-		local main = gui and gui:FindFirstChild("Main")
-		local frame = main and main:FindFirstChild("MainGameFrame")
-		return frame and frame:FindFirstChild("IngameScore") or nil
-	end
-	local dmvsTeamResolverState = {
-	Snapshot = {},
-	Scoreboard = nil,
-	InGame = false,
-	LocalGame = nil,
-	LastRefresh = 0,
-	RefreshInterval = 2,
-	Dirty = true,
-	WatchConnections = {}
-	}
-	local function dmvsInvalidateScoreboard()
-		dmvsTeamResolverState.Dirty = true
-	end
-	local function dmvsWatchScoreboard(score)
-		local state = dmvsTeamResolverState
-		if state.Scoreboard == score then
-			return
-		end
-		dmvsDisconnectConnectionList(state.WatchConnections)
-		state.Scoreboard = score
-		if not score then
-			return
-		end
-		local watchTeams
-		watchTeams = function()
-			dmvsInvalidateScoreboard()
-			dmvsDisconnectConnectionList(state.WatchConnections)
-			state.WatchConnections[#state.WatchConnections + 1] = score.ChildAdded:Connect(watchTeams)
-			state.WatchConnections[#state.WatchConnections + 1] = score.ChildRemoved:Connect(watchTeams)
-			for _, name in ipairs({"TeamRed", "TeamBlue"}) do
-				local folder = score:FindFirstChild(name)
-				if folder then
-					state.WatchConnections[#state.WatchConnections + 1] = folder.ChildAdded:Connect(dmvsInvalidateScoreboard)
-					state.WatchConnections[#state.WatchConnections + 1] = folder.ChildRemoved:Connect(dmvsInvalidateScoreboard)
-				end
-			end
-		end
-		watchTeams()
-	end
-	local function dmvsRefreshScoreboardTeams(force)
-		local state = dmvsTeamResolverState
+
 		local now = os.clock()
-		local localGame = player:GetAttribute("Game")
-		if not force and not state.Dirty and now - state.LastRefresh < state.RefreshInterval
-			and state.LocalGame == localGame
-			and (not state.Scoreboard or state.Scoreboard.Parent) then
-			return state.Snapshot
-		end
-		state.LastRefresh = now
-		state.LocalGame = localGame
-		local snapshot = {}
-		local score = dmvsGetInGameScoreboard()
-		if score ~= state.Scoreboard then
-			dmvsWatchScoreboard(score)
-		end
-		for _, teamName in ipairs({"TeamRed", "TeamBlue"}) do
-			local teamFolder = score and score:FindFirstChild(teamName)
-			if teamFolder then
-				local team = teamName == "TeamRed" and "Red" or "Blue"
-				for _, entry in ipairs(teamFolder:GetChildren()) do
-					if entry:IsA("GuiObject") then
-						snapshot[string.lower(entry.Name)] = team
-					end
+		if char ~= noclipCacheChar or now - noclipCacheTime >= 1 then
+			noclipCacheChar = char
+			noclipCacheTime = now
+			table.clear(noclipCache)
+			for _, part in ipairs(char:GetDescendants()) do
+				if part:IsA("BasePart") then
+					noclipCache[#noclipCache + 1] = part
 				end
 			end
 		end
-		state.Snapshot = snapshot
-		state.Dirty = false
-		state.InGame = score ~= nil and snapshot[string.lower(player.Name)] ~= nil
-		return snapshot
-	end
-	local dmvsInfectionRoleAttributes = {"InfectionInfected", "IsInfected", "Infected", "IsZombie", "Zombie"}
-	local dmvsInfectionModeAttributes = {"GameMode", "MatchMode", "Mode"}
-	local dmvsInfectionState = {
-	Active = false,
-	LastRefresh = -math.huge,
-	RefreshInterval = 0.4,
-	RoleTeams = {},
-	Inferred = {},
-	Targets = {},
-	Converted = {},
-	ConvertedAt = {},
-	Pending = {},
-	LateJoiners = {},
-	LastLocalGame = nil,
-	LastMatchId = nil,
-	HasMatchContext = false,
-	RoundEnded = false
+
+		for _, part in ipairs(noclipCache) do
+			if part.Parent and part.CanCollide then
+				if noclipSaved[part] == nil then
+					noclipSaved[part] = true
+				end
+
+				part.CanCollide = false
+			end
+		end
+	end)
+end
+
+Movement:Section({ Title = "Speed", Icon = "zap" })
+Movement:Toggle({
+	Title = "Speed",
+	Value = false,
+	Callback = function(state)
+		SetSpeed(state)
+		notify("Speed", state)
+	end,
+})
+Movement:Slider({
+	Title = "Speed adjust",
+	Min = 0, Max = MAX_VALUE, Step = 1,
+	Value = 29,
+	Callback = function(value)
+		SPEED = math.clamp(tonumber(value) or SPEED, 0, MAX_VALUE)
+	end,
+})
+Movement:Section({ Title = "Movement", Icon = "move" })
+Movement:Toggle({
+	Title = "Infinite Jump",
+	Value = false,
+	Callback = function(state)
+		setInfiniteJump(state)
+		notify("Jump", state)
+	end,
+})
+Movement:Section({ Title = "Collision", Icon = "shield" })
+Movement:Toggle({ Title = "Noclip", Value = false, Callback = SetNoclip })
+
+local INVIS_HEIGHT = 380
+local HttpService = game:GetService("HttpService")
+function Session.Bind(name, priority, callback)
+	RunService:BindToRenderStep(name, priority, callback)
+end
+function Session.Unbind(name)
+	RunService:UnbindFromRenderStep(name)
+end
+local obscuraInvisSettleUntil = 0
+
+do
+	local invisState = {
+		Enabled = false,
+		Session = 0,
+		Character = nil,
+		Root = nil,
+		Humanoid = nil,
+		Pending = nil,
+		OriginalTransparency = {},
+		HeartbeatConnection = nil,
+		SteppedConnection = nil,
+		DescendantConnection = nil,
+		CharacterAddedConnection = nil,
+		CharacterRemovingConnection = nil,
+		RenderBound = false
 	}
-	local function dmvsInfectionReadMarker(holder)
-		if not holder then
-			return nil
-		end
-		if holder:GetAttribute("InfectionPatientZero") == true then
-			return true
-		end
-		local sawSurvivor = false
-		for _, name in ipairs(dmvsInfectionRoleAttributes) do
-			local value = holder:GetAttribute(name)
-			if typeof(value) == "boolean" then
-				if value then
-					return true
-				end
-				sawSurvivor = true
-			elseif typeof(value) == "string" then
-				local normalized = value:lower()
-				if normalized == "infected" or normalized == "infection" or normalized == "zombie" or normalized == "true" then
-					return true
-				end
-				if normalized == "survivor" or normalized == "human" or normalized == "false" then
-					sawSurvivor = true
-				end
-			end
-		end
-		if sawSurvivor then
-			return false
-		end
-		return nil
-	end
-	local function dmvsInfectionHasPatientZero(other)
-		if other:GetAttribute("InfectionPatientZero") == true then
-			return true
-		end
-		local character = other.Character
-		if not character then
-			return false
-		end
-		if character:GetAttribute("InfectionPatientZero") == true then
-			return true
-		end
-		local humanoid = character:FindFirstChildOfClass("Humanoid")
-		return humanoid ~= nil and humanoid:GetAttribute("InfectionPatientZero") == true
-	end
-	local function dmvsInfectionAttribute(playerInstance)
-		if not playerInstance then
-			return nil
-		end
-		local character = playerInstance.Character
-		local characterStatus = dmvsInfectionReadMarker(character)
-		local playerStatus = dmvsInfectionReadMarker(playerInstance)
+	local invisRenderName = "ObscuraVisibilityRestore_" .. HttpService:GenerateGUID(false)
+
+	local function isAlive(character)
 		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-		local humanoidStatus = dmvsInfectionReadMarker(humanoid)
-		if characterStatus == true or playerStatus == true or humanoidStatus == true then
-			return true
-		end
-		if characterStatus == false or playerStatus == false or humanoidStatus == false then
-			return false
-		end
-		return nil
+		return humanoid ~= nil and humanoid.Health > 0
 	end
-	local function dmvsReadInfectionRoster(teams)
-		local frame = playerGui:FindFirstChild("Main")
-		frame = frame and frame:FindFirstChild("MainGameFrame")
-		if not frame then
+
+	local function restorePosition()
+		local pending = invisState.Pending
+		invisState.Pending = nil
+		if not pending then
 			return
 		end
-		local playerFrame = frame:FindFirstChild("PlayersFrame")
-		local regularFrame = frame:FindFirstChild("IngameScore")
-		local playerNames = {}
-		local displayCandidates = {}
-		local ambiguousDisplays = {}
-		for _, other in ipairs(Players:GetPlayers()) do
-			playerNames[other.Name:lower()] = other
-			playerNames[tostring(other.UserId)] = other
-			local displayKey = other.DisplayName:lower()
-			if displayCandidates[displayKey] then
-				ambiguousDisplays[displayKey] = true
-			end
-			displayCandidates[displayKey] = other
+
+		if pending.Root.Parent then
+			pending.Root.CFrame = pending.CFrame
 		end
-		for displayKey, other in pairs(displayCandidates) do
-			if not ambiguousDisplays[displayKey] and not playerNames[displayKey] then
-				playerNames[displayKey] = other
-			end
+
+		if pending.Humanoid.Parent then
+			pending.Humanoid.CameraOffset = pending.CameraOffset
 		end
-		local function collect(group, team)
-			if not group then
+	end
+
+	local function modifyPart(part)
+		if not part:IsA("BasePart") or part.Transparency ~= 0 then
+			return
+		end
+
+		local original = invisState.OriginalTransparency
+		if original[part] ~= nil then
+			return
+		end
+
+		original[part] = part.Transparency
+		part.Transparency = 0.5
+	end
+
+	local function restoreTransparency()
+		if invisState.DescendantConnection then
+			invisState.DescendantConnection:Disconnect()
+			invisState.DescendantConnection = nil
+		end
+
+		for part, transparency in pairs(invisState.OriginalTransparency) do
+			if part.Parent and part.Transparency == 0.5 then
+				part.Transparency = transparency
+			end
+
+			invisState.OriginalTransparency[part] = nil
+		end
+	end
+
+	local function stopCharacter()
+		if invisState.HeartbeatConnection then
+			invisState.HeartbeatConnection:Disconnect()
+			invisState.HeartbeatConnection = nil
+		end
+
+		if invisState.SteppedConnection then
+			invisState.SteppedConnection:Disconnect()
+			invisState.SteppedConnection = nil
+		end
+
+		if invisState.RenderBound then
+			pcall(function()
+				Session.Unbind(invisRenderName)
+			end)
+			invisState.RenderBound = false
+		end
+
+		restorePosition()
+		restoreTransparency()
+		invisState.Character = nil
+		invisState.Root = nil
+		invisState.Humanoid = nil
+	end
+
+	obscuraInvisRestore = restorePosition
+
+	local function updatePosition()
+		if not invisState.Enabled or invisState.Pending then
+			return
+		end
+
+		local root, humanoid = invisState.Root, invisState.Humanoid
+		if not root or not humanoid or not root.Parent or not humanoid.Parent
+			or player.Character ~= invisState.Character or not isAlive(invisState.Character) or root.Anchored then
+			return
+		end
+
+		local originalCFrame = root.CFrame
+		local displacedCFrame = originalCFrame + Vector3.new(0, INVIS_HEIGHT, 0)
+		invisState.Pending = {
+			Root = root,
+			Humanoid = humanoid,
+			CFrame = originalCFrame,
+			CameraOffset = humanoid.CameraOffset
+		}
+		root.CFrame = displacedCFrame
+		humanoid.CameraOffset = displacedCFrame:ToObjectSpace(CFrame.new(originalCFrame.Position)).Position
+	end
+
+	local function bindCharacter(character, session)
+		Session.Spawn(function()
+			local root = character:FindFirstChild("HumanoidRootPart") or character:WaitForChild("HumanoidRootPart", 5)
+			local humanoid = character:FindFirstChildOfClass("Humanoid") or character:WaitForChild("Humanoid", 5)
+			if not invisState.Enabled or session ~= invisState.Session or player.Character ~= character
+				or not root or not humanoid or not isAlive(character) then
 				return
 			end
-			for _, entry in ipairs(group:GetChildren()) do
-				if entry:IsA("GuiObject") then
-					local other = playerNames[entry.Name:lower():gsub("^@", "")]
-					if not other then
-						local entryUserId = entry:GetAttribute("UserId")
-						if entryUserId then
-							other = playerNames[tostring(entryUserId)]
-						end
-					end
-					if not other then
-						for _, sub in ipairs(entry:GetDescendants()) do
-							if sub:IsA("TextLabel") and (sub.Name == "PlayerName" or sub.Name == "TextLabel") then
-								other = playerNames[sub.Text:lower():gsub("^@", "")]
-								if other then
-									break
-								end
-							end
-						end
-					end
-					if other then
-						teams[other] = team
-					end
-				end
-			end
-		end
-		if regularFrame then
-			collect(regularFrame:FindFirstChild("TeamRed"), "Red")
-			collect(regularFrame:FindFirstChild("TeamBlue"), "Blue")
-		end
-		if playerFrame then
-			collect(playerFrame:FindFirstChild("TeamRedFrame"), "Red")
-			collect(playerFrame:FindFirstChild("TeamBlueFrame"), "Blue")
-		end
-	end
-	local function dmvsClearInfectionRound(ended)
-		local state = dmvsInfectionState
-		table.clear(state.Converted)
-		table.clear(state.ConvertedAt)
-		table.clear(state.Pending)
-		table.clear(state.LateJoiners)
-		table.clear(state.Inferred)
-		table.clear(state.Targets)
-		table.clear(state.RoleTeams)
-		state.Active = false
-		state.RoundEnded = ended == true
-		state.LastRefresh = -math.huge
-		if dmvsInvalidateRedirectSelection then
-			dmvsInvalidateRedirectSelection()
-		end
-	end
-	local function dmvsRefreshInfectionState(force)
-		local state = dmvsInfectionState
-		local now = os.clock()
-		local localGame = player:GetAttribute("Game")
-		local matchId = player:GetAttribute("MatchId")
-		if state.HasMatchContext and (localGame ~= state.LastLocalGame or matchId ~= state.LastMatchId) then
-			dmvsClearInfectionRound(false)
-		end
-		state.HasMatchContext = true
-		state.LastLocalGame = localGame
-		state.LastMatchId = matchId
-		if not force and now - state.LastRefresh < state.RefreshInterval then
-			return state
-		end
-		state.LastRefresh = now
-		local regularRoster = dmvsRefreshScoreboardTeams(false)
-		local foundPatientZero = false
-		local ownCharacter = player.Character
-		local myRoot = ownCharacter and ownCharacter:FindFirstChild("HumanoidRootPart")
-		local allPlayers = Players:GetPlayers()
-		for _, other in ipairs(allPlayers) do
-			if dmvsInfectionHasPatientZero(other) then
-				local compatible = other == player
-				if not compatible then
-					compatible = true
-					local otherGame = other:GetAttribute("Game")
-					local otherMatch = other:GetAttribute("MatchId")
-					if localGame ~= nil and localGame ~= ""
-						and otherGame ~= nil and otherGame ~= "" and localGame ~= otherGame then
-						compatible = false
-					end
-					if (localGame == nil or localGame == "")
-						and otherGame ~= nil and otherGame ~= "" then
-						compatible = false
-					end
-					if matchId ~= nil and matchId ~= ""
-						and otherMatch ~= nil and otherMatch ~= "" and matchId ~= otherMatch then
-						compatible = false
-					end
-					local theirCharacter = other.Character
-					local theirRoot = theirCharacter and theirCharacter:FindFirstChild("HumanoidRootPart")
-					if myRoot and theirRoot and (myRoot.Position - theirRoot.Position).Magnitude > 1200 then
-						compatible = false
-					end
-				end
-				if compatible then
-					foundPatientZero = true
-					break
-				end
-			end
-		end
-		local modeAttribute
-		for _, name in ipairs(dmvsInfectionModeAttributes) do
-			local value = player:GetAttribute(name)
-			if typeof(value) == "string" and value ~= "" then
-				modeAttribute = value:lower()
-				break
-			end
-		end
-		if not modeAttribute then
-			for _, name in ipairs(dmvsInfectionModeAttributes) do
-				local value = workspace:GetAttribute(name)
-				if typeof(value) == "string" and value ~= "" then
-					modeAttribute = value:lower()
-					break
-				end
-			end
-		end
-		local active = not state.RoundEnded and
-		(modeAttribute == "infection" or
-		(not modeAttribute and (foundPatientZero or
-		(state.Active and not dmvsTeamResolverState.InGame))))
-		if not active then
-			if modeAttribute and modeAttribute ~= "infection" and next(state.LateJoiners) ~= nil then
-				table.clear(state.LateJoiners)
-			end
-			if state.Active or next(state.Targets) ~= nil then
-				if modeAttribute and modeAttribute ~= "infection" then
-					dmvsClearInfectionRound(false)
-				else
-					state.Active = false
-					table.clear(state.Targets)
-					table.clear(state.Inferred)
-					table.clear(state.RoleTeams)
-					if dmvsInvalidateRedirectSelection then
-						dmvsInvalidateRedirectSelection()
-					end
-				end
-			end
-			return state
-		end
-		state.Active = true
-		local teams = {}
-		dmvsReadInfectionRoster(teams)
-		state.RoleTeams = teams
-		local infectedTeam
-		local ambiguousTeam = false
-		local markers = {}
-		for _, other in ipairs(allPlayers) do
-			local marker = dmvsInfectionAttribute(other)
-			markers[other] = marker
-			if marker == true or state.Converted[other] == true then
-				local team = teams[other]
-				if team then
-					if infectedTeam and infectedTeam ~= team then
-						ambiguousTeam = true
-					end
-					infectedTeam = team
-				end
-			end
-		end
-		local inferred = {}
-		if infectedTeam and not ambiguousTeam then
-			for other, team in pairs(teams) do
-				if team == infectedTeam and markers[other] ~= false then
-					inferred[other] = true
-				end
-			end
-		end
-		state.Inferred = inferred
-		local function createTargets()
-			local targets = {}
-			for _, other in ipairs(allPlayers) do
-				if markers[other] == true or state.Converted[other] == true
-					or (markers[other] ~= false and inferred[other] == true) then
-					targets[other] = true
-				end
-			end
-			return targets
-		end
-		local targets = createTargets()
-		local infectedRoots = {}
-		for infectedPlayer in pairs(targets) do
-			local infectedCharacter = infectedPlayer.Character
-			local infectedRoot = infectedCharacter and infectedCharacter:FindFirstChild("HumanoidRootPart")
-			if infectedRoot and infectedRoot:IsA("BasePart") then
-				infectedRoots[#infectedRoots + 1] = infectedRoot
-			end
-		end
-		for _, other in ipairs(allPlayers) do
-			if other ~= player and state.LateJoiners[other] and markers[other] == nil
-				and not targets[other] and other.Character then
-				local rosterTeam = teams[other] or regularRoster[other.Name:lower()]
-				local otherGame = other:GetAttribute("Game")
-				local otherMatch = other:GetAttribute("MatchId")
-				local sameGame = localGame ~= nil and localGame ~= "" and otherGame == localGame
-				local sameMatch = matchId ~= nil and matchId ~= "" and otherMatch == matchId
-				local differentGame = localGame ~= nil and localGame ~= "" and otherGame ~= nil
-				and otherGame ~= "" and otherGame ~= localGame
-				local differentMatch = matchId ~= nil and matchId ~= "" and otherMatch ~= nil
-				and otherMatch ~= "" and otherMatch ~= matchId
-				if not differentGame and not differentMatch then
-					local sharesInfectedTeam = false
-					for infectedPlayer in pairs(targets) do
-						local infectedRobloxTeam = infectedPlayer.Team
-						if infectedRobloxTeam and other.Team == infectedRobloxTeam
-							and (markers[infectedPlayer] == true or state.Converted[infectedPlayer] == true
-							or inferred[infectedPlayer] == true) then
-							sharesInfectedTeam = true
-							break
-						end
-					end
-					local nearInfected = false
-					if not rosterTeam and not sameGame and not sameMatch and not sharesInfectedTeam then
-						local characterRoot = other.Character:FindFirstChild("HumanoidRootPart")
-						if characterRoot and characterRoot:IsA("BasePart") then
-							local position = characterRoot.Position
-							for _, infectedRoot in ipairs(infectedRoots) do
-								if (infectedRoot.Position - position).Magnitude <= 300 then
-									nearInfected = true
-									break
-								end
-							end
-						end
-					end
-					local participates = rosterTeam ~= nil or sameGame or sameMatch
-					or sharesInfectedTeam or nearInfected
-					if participates and (not infectedTeam or ambiguousTeam or not rosterTeam or rosterTeam == infectedTeam) then
-						targets[other] = true
-					end
-				end
-			end
-		end
-		local pending = state.Pending
-		local changed = true
-		while changed do
-			changed = false
-			for index = #pending, 1, -1 do
-				local entry = pending[index]
-				if now - entry.Time > 10 or entry.Killer.Parent ~= Players or entry.Victim.Parent ~= Players then
-					table.remove(pending, index)
-				elseif targets[entry.Killer] and not targets[entry.Victim]
-					and (not state.ConvertedAt[entry.Killer]
-					or state.ConvertedAt[entry.Killer] <= entry.Time) then
-					state.Converted[entry.Victim] = true
-					state.ConvertedAt[entry.Victim] = entry.Time
-					targets[entry.Victim] = true
-					table.remove(pending, index)
-					changed = true
-				elseif targets[entry.Killer] then
-					table.remove(pending, index)
-				end
-			end
-		end
-		local previous = state.Targets
-		local targetChanged = false
-		for other in pairs(previous) do
-			if not targets[other] then
-				targetChanged = true;
-				break
-			end
-		end
-		if not targetChanged then
-			for other in pairs(targets) do
-				if not previous[other] then
-					targetChanged = true;
-					break
-				end
-			end
-		end
-		state.Targets = targets
-		if targetChanged and dmvsInvalidateRedirectSelection then
-			dmvsInvalidateRedirectSelection()
-		end
-		return state
-	end
-	dmvsIsInfectionMode = function()
-		return dmvsRefreshInfectionState(false).Active
-	end
-	local function dmvsIsInfectedTarget(targetPlayer)
-		if not targetPlayer then
-			return false
-		end
-		local state = dmvsRefreshInfectionState(false)
-		return state.Active and state.Targets[targetPlayer] == true
-	end
-	local function dmvsInfectionMatchAllowed(targetPlayer, allowMissingCharacter)
-		if not targetPlayer or targetPlayer == player or not targetPlayer.Parent
-			or (not allowMissingCharacter and not targetPlayer.Character) then
-			return false
-		end
-		local myGame = player:GetAttribute("Game")
-		local targetGame = targetPlayer:GetAttribute("Game")
-		if myGame ~= nil and myGame ~= "" and targetGame ~= nil and targetGame ~= "" and myGame ~= targetGame then
-			return false
-		end
-		if (myGame == nil or myGame == "") and targetGame ~= nil and targetGame ~= "" then
-			return false
-		end
-		local myMatch = player:GetAttribute("MatchId")
-		local targetMatch = targetPlayer:GetAttribute("MatchId")
-		if myMatch ~= nil and myMatch ~= "" and targetMatch ~= nil and targetMatch ~= "" and myMatch ~= targetMatch then
-			return false
-		end
-		local myRoot = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
-		local otherRoot = targetPlayer.Character and targetPlayer.Character:FindFirstChild("HumanoidRootPart")
-		if myRoot and otherRoot and (myRoot.Position - otherRoot.Position).Magnitude > 1200 then
-			return false
-		end
-		return true
-	end
-	local function dmvsInfectionMarkDirty()
-		dmvsInfectionState.LastRefresh = -math.huge
-	end
-	local function dmvsInfectionOnKill(killer, victim)
-		if typeof(killer) ~= "Instance" or not killer:IsA("Player")
-			or typeof(victim) ~= "Instance" or not victim:IsA("Player")
-			or killer == victim or not dmvsIsInfectionMode()
-			or (killer ~= player and not dmvsInfectionMatchAllowed(killer, true))
-			or (victim ~= player and not dmvsInfectionMatchAllowed(victim, true)) then
-			return
-		end
-		local state = dmvsRefreshInfectionState(false)
-		if state.Targets[victim] then
-			return
-		end
-		if state.Targets[killer] then
-			state.Converted[victim] = true
-			state.ConvertedAt[victim] = os.clock()
-			state.LastRefresh = -math.huge
-			dmvsRefreshInfectionState(true)
-		else
-			if #state.Pending >= 96 then
-				table.remove(state.Pending, 1)
-			end
-			state.Pending[#state.Pending + 1] = {Killer = killer, Victim = victim, Time = os.clock()}
-			state.LastRefresh = -math.huge
-		end
-	end
-	local dmvsIsInSameGame
-	dmvsIsInSameGame = function(targetPlayer)
-		if not targetPlayer or targetPlayer == player or not targetPlayer.Parent then
-			return false
-		end
-		if dmvsIsInfectionMode() then
-			return dmvsInfectionMatchAllowed(targetPlayer) and dmvsIsInfectedTarget(targetPlayer)
-		end
-		local roster = dmvsRefreshScoreboardTeams(false)
-		if not dmvsTeamResolverState.InGame or not roster[string.lower(targetPlayer.Name)] then
-			return false
-		end
-		local myGame = player:GetAttribute("Game")
-		local targetGame = targetPlayer:GetAttribute("Game")
-		if myGame ~= nil and myGame ~= "" and targetGame ~= nil and targetGame ~= "" then
-			if myGame ~= targetGame then
-				return false
-			end
-		elseif (myGame == nil or myGame == "") and targetGame ~= nil and targetGame ~= "" then
-			return false
-		end
-		local myMatch = player:GetAttribute("MatchId")
-		local targetMatch = targetPlayer:GetAttribute("MatchId")
-		if myMatch ~= nil and myMatch ~= "" and targetMatch ~= nil and targetMatch ~= "" and myMatch ~= targetMatch then
-			return false
-		end
-		return true
-	end
-	local function dmvsResolvePlayerTeam(targetPlayer)
-		if not targetPlayer then
-			return nil
-		end
-		local snapshot = dmvsRefreshScoreboardTeams(false)
-		local byName = snapshot[string.lower(targetPlayer.Name)]
-		if not byName and targetPlayer.DisplayName then
-			byName = snapshot[string.lower(targetPlayer.DisplayName)]
-		end
-		if byName then
-			return byName
-		end
-		local attr = targetPlayer:GetAttribute("Team") or targetPlayer:GetAttribute("team")
-		if attr ~= nil and tostring(attr) ~= "" then
-			return tostring(attr)
-		end
-		if targetPlayer.Team then
-			return targetPlayer.Team.Name
-		end
-		local teamColor = targetPlayer.TeamColor
-		if teamColor and teamColor.Name ~= "White" and teamColor.Name ~= "Medium stone grey" then
-			return "Color:" .. teamColor.Name
-		end
-		return nil
-	end
-	local function dmvsPlayersAreEnemies(firstPlayer, secondPlayer)
-		if not firstPlayer or not secondPlayer or firstPlayer == secondPlayer then
-			return false
-		end
-		if dmvsIsInfectionMode() then
-			return dmvsIsInfectedTarget(secondPlayer)
-		end
-		local firstTeam = dmvsResolvePlayerTeam(firstPlayer)
-		local secondTeam = dmvsResolvePlayerTeam(secondPlayer)
-		if firstTeam ~= nil and secondTeam ~= nil then
-			return firstTeam ~= secondTeam
-		end
-		return true
-	end
-	local function updateMyTeam()
-		dmvsInvalidateScoreboard()
-		if dmvsInvalidateRedirectSelection then
-			dmvsInvalidateRedirectSelection()
-		end
-	end
-	local function updateEnemy()
-		dmvsInvalidateScoreboard()
-		dmvsInfectionMarkDirty()
-		if dmvsInvalidateRedirectSelection then
-			dmvsInvalidateRedirectSelection()
-		end
-	end
-	local dmvsTeamPlayerConnections = {}
-	local dmvsInfectionCharacterConnections = {}
-	local function disconnectPlayerTeamEvents(p)
-		dmvsDisconnectConnectionList(dmvsInfectionCharacterConnections[p])
-		dmvsInfectionCharacterConnections[p] = nil
-		local connections = dmvsTeamPlayerConnections[p]
-		if connections then
-			dmvsDisconnectConnectionList(connections)
-			dmvsTeamPlayerConnections[p] = nil
-		end
-	end
-	local function dmvsWatchInfectionCharacter(p, character)
-		dmvsDisconnectConnectionList(dmvsInfectionCharacterConnections[p])
-		dmvsInfectionCharacterConnections[p] = nil
-		if not character then
-			return
-		end
-		local connections = {}
-		dmvsInfectionCharacterConnections[p] = connections
-		local function changed(name)
-			if name == "InfectionPatientZero" or name == "InfectionInfected"
-				or name == "IsInfected" or name == "Infected"
-				or name == "IsZombie" or name == "Zombie" then
-				dmvsInfectionMarkDirty()
-				updateEnemy()
-			end
-		end
-		connections[#connections + 1] = character.AttributeChanged:Connect(changed)
-		local function bindHumanoid(humanoid)
-			if humanoid and humanoid:IsA("Humanoid") then
-				connections[#connections + 1] = humanoid.AttributeChanged:Connect(changed)
-			end
-		end
-		bindHumanoid(character:FindFirstChildOfClass("Humanoid"))
-		connections[#connections + 1] = character.ChildAdded:Connect(function(child)
-			if child:IsA("Humanoid") then
-				bindHumanoid(child)
-				dmvsInfectionMarkDirty()
-			end
-		end)
-	end
-	local function setupPlayerEvents(p)
-		if not p or p == player or not p.Parent then
-			return
-		end
-		disconnectPlayerTeamEvents(p)
-		dmvsTeamPlayerConnections[p] = {
-		p:GetPropertyChangedSignal("Team"):Connect(updateEnemy),
-		p:GetPropertyChangedSignal("TeamColor"):Connect(updateEnemy),
-		p:GetAttributeChangedSignal("Team"):Connect(updateEnemy),
-		p:GetAttributeChangedSignal("team"):Connect(updateEnemy),
-		p:GetAttributeChangedSignal("Game"):Connect(updateEnemy),
-		p:GetAttributeChangedSignal("MatchId"):Connect(updateEnemy),
-		p.AttributeChanged:Connect(function(name)
-			if name == "InfectionPatientZero" or name == "InfectionInfected"
-				or name == "IsInfected" or name == "Infected"
-				or name == "IsZombie" or name == "Zombie" then
-				dmvsInfectionMarkDirty()
-				updateEnemy()
-			end
-		end),
-		p.CharacterAdded:Connect(function(character)
-			dmvsWatchInfectionCharacter(p, character)
-			dmvsInfectionMarkDirty()
-			updateEnemy()
-		end),
-		p.CharacterRemoving:Connect(function(character)
-			dmvsWatchInfectionCharacter(p, nil)
-			dmvsInfectionMarkDirty()
-			if dmvsClearTargetParts then
-				dmvsClearTargetParts(character)
-			end
-		end)
-		}
-		dmvsWatchInfectionCharacter(p, p.Character)
-		updateEnemy()
-	end
-	local uzTargetConnections = {}
-	local uzTargetMonitorActive = false
-	local uzTargetMonitorSession = 0
-	local function uzMonitorConnection(connection)
-		uzTargetConnections[#uzTargetConnections + 1] = connection
-		return connection
-	end
-	local function uzStartTargetMonitor()
-		if uzTargetMonitorActive then
-			return
-		end
-		uzTargetMonitorActive = true
-		uzTargetMonitorSession += 1
-		local session = uzTargetMonitorSession
-		local function localChanged()
-			updateMyTeam();
-			dmvsInfectionMarkDirty()
-		end
-		for _, name in ipairs({"Team", "TeamColor"}) do
-			uzMonitorConnection(player:GetPropertyChangedSignal(name):Connect(localChanged))
-		end
-		for _, name in ipairs({"Team", "team", "Game", "MatchId", "GameMode", "MatchMode", "Mode"}) do
-			uzMonitorConnection(player:GetAttributeChangedSignal(name):Connect(localChanged))
-		end
-		uzMonitorConnection(player.AttributeChanged:Connect(function(name)
-			if name == "InfectionPatientZero" or name == "InfectionInfected" or name == "IsInfected"
-				or name == "Infected" or name == "IsZombie" or name == "Zombie" then
-				dmvsInfectionMarkDirty()
-			end
-		end))
-		uzMonitorConnection(player.CharacterAdded:Connect(dmvsInfectionMarkDirty))
-		uzMonitorConnection(playerGui.DescendantAdded:Connect(function(instance)
-			if instance.Name == "IngameScore" or instance.Name == "TeamRed" or instance.Name == "TeamBlue" then
-				dmvsInvalidateScoreboard();
-				dmvsInfectionMarkDirty()
-			end
-		end))
-		uzMonitorConnection(playerGui.DescendantRemoving:Connect(function(instance)
-			if instance == dmvsTeamResolverState.Scoreboard or instance.Name == "IngameScore"
-				or instance.Name == "TeamRed" or instance.Name == "TeamBlue" then
-				dmvsInvalidateScoreboard();
-				dmvsInfectionMarkDirty()
-			end
-		end))
-		for _, other in ipairs(Players:GetPlayers()) do
-			if other ~= player then
-				setupPlayerEvents(other)
-			end
-		end
-		uzMonitorConnection(Players.PlayerAdded:Connect(function(other)
-			dmvsInfectionState.LateJoiners[other] = true
-			setupPlayerEvents(other)
-			dmvsInfectionMarkDirty()
-		end))
-		uzMonitorConnection(Players.PlayerRemoving:Connect(function(other)
-			disconnectPlayerTeamEvents(other)
-			for i = #dmvsInfectionState.Pending, 1, -1 do
-				local entry = dmvsInfectionState.Pending[i]
-				if entry.Killer == other or entry.Victim == other then
-					table.remove(dmvsInfectionState.Pending, i)
-				end
-			end
-			for _, bucket in ipairs({"Converted", "ConvertedAt", "LateJoiners", "Inferred", "Targets", "RoleTeams"}) do
-				dmvsInfectionState[bucket][other] = nil
-			end
-			updateEnemy()
-		end))
-		dmvsInvalidateScoreboard()
-		dmvsInfectionMarkDirty()
-		task.spawn(function()
-			local registered = {}
-			local listeners = {
-			["RE/Combat/Killed"] = dmvsInfectionOnKill,
-			["RE/Match/PlayerRespawned"] = dmvsInfectionMarkDirty,
-			["RE/Match/StartRoundGui"] = function()
-				dmvsClearInfectionRound(false)
-			end,
-			["RE/Match/MatchResults"] = function()
-				if dmvsInfectionState.Active then
-					dmvsClearInfectionRound(true)
-				end
-			end
-			}
-			while uzTargetMonitorActive and session == uzTargetMonitorSession do
-				local packages = ReplicatedStorage:FindFirstChild("Packages")
-				local networking = packages and packages:FindFirstChild("Networking")
-				local finished = true
-				for name, callback in pairs(listeners) do
-					if not registered[name] then
-						local remote = networking and networking:FindFirstChild(name)
-						if remote and remote:IsA("RemoteEvent") then
-							uzMonitorConnection(remote.OnClientEvent:Connect(callback))
-							registered[name] = true
-						else
-							finished = false
-						end
-					end
-				end
-				if finished then
-					break
-				end
-				task.wait(2)
-			end
-		end)
-	end
-	local function uzStopTargetMonitor()
-		if not uzTargetMonitorActive then
-			return
-		end
-		uzTargetMonitorActive = false
-		uzTargetMonitorSession += 1
-		dmvsDisconnectConnectionList(uzTargetConnections)
-		for other in pairs(dmvsTeamPlayerConnections) do
-			disconnectPlayerTeamEvents(other)
-		end
-		dmvsDisconnectConnectionList(dmvsTeamResolverState.WatchConnections)
-		dmvsTeamResolverState.Scoreboard = nil
-		dmvsTeamResolverState.Snapshot = {}
-		dmvsTeamResolverState.InGame = false
-		dmvsTeamResolverState.Dirty = true
-		dmvsClearInfectionRound(false)
-	end
-	uzRefreshTargetMonitor = function()
-		if autoShootEnabled or autoShootAgresivoEnabled or silentAimManualEnabled
-			or silentAimFovEnabled or triggerEnabled or (getgenv().UZ_CL and getgenv().UZ_CL.on) or (getgenv().UZ_SK and getgenv().UZ_SK.on)
-			or (getgenv().UZ_AT and (getgenv().UZ_AT.on or getgenv().UZ_AT.visual)) or equipGunEnabled or (espEnabled and espSettings.Glow)
-			or hitboxEnabled or KillAllEnabled or (KillAllInstance2 and KillAllInstance2.running) then
-			uzStartTargetMonitor()
-		else
-			uzStopTargetMonitor()
-		end
-	end
-	isEnemy = function(targetPlayer)
-		if getgenv().UzStaff(targetPlayer) then
-			return false
-		end
-		if not dmvsIsInSameGame(targetPlayer) or not targetPlayer.Character then
-			return false
-		end
-		if not dmvsIsTargetAlive(targetPlayer) then
-			return false
-		end
-		return dmvsPlayersAreEnemies(player, targetPlayer)
-	end
-	esEnemigoValido = function(other)
-		if not isEnemy(other) then
-			return false
-		end
-		local character = other.Character
-		return character ~= nil and not character:FindFirstChildOfClass("ForceField")
-		and dmvsIsTargetAlive(other)
-	end
-	local SAFE_ZONES = {
-	{Center = Vector3.new(-320.50, 280.82, 16.00), Radius = 500},
-	{Center = Vector3.new(1564.14, -155.45, 40.04), Radius = 300}
-	}
-	getgenv().UZ_SAFE_ZONES = SAFE_ZONES
-	getgenv().UZ_DMVS = {
-	team = dmvsResolvePlayerTeam,
-	infection = dmvsIsInfectionMode,
-	roster = function()
-		return dmvsRefreshScoreboardTeams(false)
-	end,
-	}
-	estaEnLobby = function()
-		local character = player.Character
-		if not character then
-			return true
-		end
-		if character:FindFirstChildOfClass("ForceField") then
-			return true
-		end
-		if player.Team then
-			local name = player.Team.Name:lower()
-			if name:find("lobby") or name:find("spectat") or name:find("espectador")
-				or name:find("menu") or name:find("dead") then
-				return true
-			end
-		end
-		local root = character:FindFirstChild("HumanoidRootPart")
-		if root then
-			for _, zone in ipairs(SAFE_ZONES) do
-				if (root.Position - zone.Center).Magnitude <= zone.Radius then
-					return true
-				end
-			end
-		end
-		return false
-	end
-	IsInMatchStrict = function()
-		if estaEnLobby() then
-			return false
-		end
-		dmvsRefreshScoreboardTeams(false)
-		return dmvsTeamResolverState.InGame or dmvsIsInfectionMode()
-	end
-	esCuchillo = function(tool)
-		if not tool or not tool:IsA("Tool") then
-			return false
-		end
-		if tool:FindFirstChild("Slash") or tool:FindFirstChild("SlashStart") then
-			return true
-		end
-		local name = tool.Name:lower()
-		return name:find("knife", 1, true) ~= nil or name:find("cuchillo", 1, true) ~= nil
-		or name:find("dagger", 1, true) ~= nil
-	end
-	esPistola = function(tool)
-		if not tool or not tool:IsA("Tool") then
-			return false
-		end
-		local beam = tool:FindFirstChild("showBeam")
-		return beam ~= nil and beam:IsA("RemoteEvent")
-	end
-	obtenerPistola = function()
-		local character = player.Character
-		if character then
-			for _, tool in ipairs(character:GetChildren()) do
-				if esPistola(tool) then
-					return tool
-				end
-			end
-		end
-		local backpack = player:FindFirstChildOfClass("Backpack")
-		if backpack then
-			for _, tool in ipairs(backpack:GetChildren()) do
-				if esPistola(tool) then
-					return tool
-				end
-			end
-		end
-		return nil
-	end
-end
 
-getgenv().__UzHbOrig = getgenv().__UzHbOrig or setmetatable({}, { __mode = "k" })
-local function hbRestaurar(part)
-	local o = getgenv().__UzHbOrig[part]
-	if not o then
-		return
-	end
-	getgenv().__UzHbOrig[part] = nil
-	if part.Parent then
-		pcall(function()
-			part.Size, part.Transparency, part.Color = o.Size, o.Transparency, o.Color
-			part.CanCollide, part.Massless = o.CanCollide, o.Massless
-		end)
-	end
-end
-local function limpiarHitboxes()
-	for part in pairs(getgenv().__UzHbOrig) do
-		hbRestaurar(part)
-	end
-	for _, targetPlayer in ipairs(Players:GetPlayers()) do
-		local character = targetPlayer.Character
-		local viejo = character and character:FindFirstChild("GhostHitbox")
-		if viejo then
-			viejo:Destroy()
-		end
-	end
-end
-do
-	local uzHitboxWorkerRunning = false
-	local function tpkOn()
-		return getgenv().UZ_TPK ~= nil and getgenv().UZ_TPK.on == true
-	end
-	local function hbModo()
-		local c = player.Character
-		local t = c and c:FindFirstChildOfClass("Tool")
-		if autoShootAgresivoEnabled and autoShootTargetPart == "Hitbox invisible"
-			and ((t and not esCuchillo(t)) or (not t and equipGunEnabled)) then
-			return 28, true
-		end
-		if tpkOn() then
-			return 14, true
-		end
-		if hitboxEnabled then
-			return hitboxSize, hitboxInvisible
-		end
-		return nil
-	end
-	uzStartHitboxWorker = function()
-		if uzHitboxWorkerRunning or not (hitboxEnabled or autoShootAgresivoEnabled or tpkOn()) then
-			return
-		end
-		uzHitboxWorkerRunning = true
-		if getgenv().__UzHbStep then
-			pcall(function()
-				getgenv().__UzHbStep:Disconnect()
+			invisState.Character = character
+			invisState.Root = root
+			invisState.Humanoid = humanoid
+			for _, descendant in ipairs(character:GetDescendants()) do
+				modifyPart(descendant)
+			end
+
+			invisState.DescendantConnection = Session.Connect(character.DescendantAdded, function(descendant)
+				if invisState.Enabled and invisState.Character == character then
+					modifyPart(descendant)
+				end
 			end)
+
+			local ok = pcall(function()
+				Session.Bind(invisRenderName, Enum.RenderPriority.Camera.Value - 1, restorePosition)
+			end)
+			if not ok then
+				stopCharacter()
+				return
+			end
+
+			invisState.RenderBound = true
+			invisState.SteppedConnection = Session.Connect(RunService.Stepped, restorePosition)
+			invisState.HeartbeatConnection = Session.Connect(RunService.Heartbeat, updatePosition)
+		end)
+	end
+
+	obscuraSetInvisibleWorker = function(enabled)
+		enabled = enabled == true
+		if invisState.Enabled == enabled then
+			return
 		end
-		getgenv().__UzHbStep = RunService.Stepped:Connect(function()
-			for part in pairs(getgenv().__UzHbOrig) do
-				if part.Parent and part.CanCollide then
-					part.CanCollide = false
+
+		invisState.Enabled = enabled
+		invisState.Session += 1
+		stopCharacter()
+		if enabled then
+			invisState.CharacterAddedConnection = Session.Connect(player.CharacterAdded, function(character)
+				invisState.Session += 1
+				stopCharacter()
+				bindCharacter(character, invisState.Session)
+			end)
+			invisState.CharacterRemovingConnection = Session.Connect(player.CharacterRemoving, function(character)
+				if invisState.Character == character then
+					invisState.Session += 1
+					stopCharacter()
 				end
+			end)
+			if player.Character then
+				bindCharacter(player.Character, invisState.Session)
 			end
-		end)
-		task.spawn(function()
-			while hitboxEnabled or autoShootAgresivoEnabled or tpkOn() do
-				task.wait(0.2)
-				if not (hitboxEnabled or autoShootAgresivoEnabled or tpkOn()) then
-					break
-				end
-				if not IsInMatchStrict() then
-					limpiarHitboxes()
-					continue
-				end
-				local tamHb, invisHb = hbModo()
-				if not tamHb then
-					limpiarHitboxes()
-					continue
-				end
-				local tamanoObjetivo = Vector3.new(tamHb, tamHb, tamHb)
-				local transObjetivo = invisHb and 1 or 0.6
-				local orig = getgenv().__UzHbOrig
-				for _, targetPlayer in ipairs(Players:GetPlayers()) do
-					if targetPlayer ~= player then
-						local character = targetPlayer.Character
-						local rootPart = character and character:FindFirstChild("HumanoidRootPart")
-						local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-						if rootPart and humanoid and humanoid.Health > 0 and isEnemy(targetPlayer) then
-							if not orig[rootPart] then
-								orig[rootPart] = { Size = rootPart.Size, Transparency = rootPart.Transparency, Color = rootPart.Color,
-								CanCollide = rootPart.CanCollide, Massless = rootPart.Massless }
-							end
-							pcall(function()
-								if rootPart.Size ~= tamanoObjetivo then
-									rootPart.Size = tamanoObjetivo
-								end
-								if rootPart.Transparency ~= transObjetivo then
-									rootPart.Transparency = transObjetivo
-								end
-								if rootPart.Color ~= hitboxColor then
-									rootPart.Color = hitboxColor
-								end
-								if rootPart.CanCollide then
-									rootPart.CanCollide = false
-								end
-							end)
-						elseif rootPart then
-							hbRestaurar(rootPart)
-						end
-					end
-				end
-				for part in pairs(orig) do
-					if not part.Parent then
-						orig[part] = nil
-					end
-				end
+		else
+			obscuraInvisSettleUntil = os.clock() + 0.45
+			if invisState.CharacterAddedConnection then
+				invisState.CharacterAddedConnection:Disconnect()
+				invisState.CharacterAddedConnection = nil
 			end
-			uzHitboxWorkerRunning = false
-			if not (hitboxEnabled or autoShootAgresivoEnabled or tpkOn()) then
-				if getgenv().__UzHbStep then
-					pcall(function()
-						getgenv().__UzHbStep:Disconnect()
-					end)
-					getgenv().__UzHbStep = nil
-				end
-				limpiarHitboxes()
+
+			if invisState.CharacterRemovingConnection then
+				invisState.CharacterRemovingConnection:Disconnect()
+				invisState.CharacterRemovingConnection = nil
 			end
-		end)
+		end
 	end
 end
 
-PlayerTab:Section({ Title = "Hitbox", Icon = "target" })
+Invisible:Section({ Title = "Invisible", Icon = "ghost" })
+Invisible:Toggle({ Title = "Invisible", Value = false, Callback = obscuraSetInvisibleWorker })
 
-PlayerTab:Toggle({
-	Title = "Hitbox Expander",
-	Value = false,
-	Callback = function(value)
-		hitboxEnabled = value == true
-		if uzRefreshTargetMonitor then
-			uzRefreshTargetMonitor()
+local stopGraphics
+do
+	local Lighting = game:GetService("Lighting")
+	local ANIME_PROPS = {
+		ClockTime = 16.4,
+		Brightness = 2.2,
+		ExposureCompensation = 0.05,
+		Ambient = Color3.fromRGB(125, 120, 155),
+		OutdoorAmbient = Color3.fromRGB(160, 160, 190),
+		ColorShift_Top = Color3.fromRGB(255, 214, 180),
+		ColorShift_Bottom = Color3.fromRGB(120, 140, 220),
+		GlobalShadows = false,
+	}
+	local enabled, glow, session = false, false, 0
+	local savedProps, disabledEffects, hiddenAtmospheres = {}, {}, {}
+	local color, atmosphere, bloom
+
+	local function apply()
+		for name, value in pairs(ANIME_PROPS) do
+			if Lighting[name] ~= value then
+				Lighting[name] = value
+			end
 		end
-		if hitboxEnabled and uzStartHitboxWorker then
-			uzStartHitboxWorker()
+		for _, child in ipairs(Lighting:GetChildren()) do
+			if child:IsA("PostEffect") and child ~= color and child ~= bloom and child.Enabled then
+				disabledEffects[child] = true
+				child.Enabled = false
+			elseif child:IsA("Atmosphere") and child ~= atmosphere then
+				hiddenAtmospheres[child] = true
+				child.Parent = nil
+			end
 		end
-	end,
-})
+		bloom.Enabled = glow
+	end
 
-PlayerTab:Toggle({
-	Title = "Hitbox Invisible",
-	Value = false,
-	Callback = function(value)
-		hitboxInvisible = value == true
-	end,
-})
+	stopGraphics = function()
+		if not enabled then return end
+		enabled = false
+		session += 1
+		color:Destroy()
+		atmosphere:Destroy()
+		bloom:Destroy()
+		for name, value in pairs(savedProps) do
+			Lighting[name] = value
+		end
+		for effect in pairs(disabledEffects) do
+			effect.Enabled = true
+		end
+		for object in pairs(hiddenAtmospheres) do
+			object.Parent = Lighting
+		end
+		table.clear(savedProps)
+		table.clear(disabledEffects)
+		table.clear(hiddenAtmospheres)
+	end
 
-PlayerTab:Slider({
-	Title = "Tamaño de Hitbox",
-	Min = 1,
-	Max = 15,
-	Step = 0.5,
-	Value = hitboxSize,
-	Flag = "Hitbox/Tamano",
-	Callback = function(value)
-		hitboxSize = tonumber(value) or hitboxSize
-	end,
-})
+	local function startGraphics()
+		if enabled then return end
+		enabled = true
+		session += 1
+		local current = session
+		for name in pairs(ANIME_PROPS) do
+			savedProps[name] = Lighting[name]
+		end
+
+		color = Instance.new("ColorCorrectionEffect")
+		color.Saturation = 0.28
+		color.Contrast = 0.12
+		color.Brightness = 0.02
+		color.TintColor = Color3.fromRGB(255, 246, 240)
+		color.Parent = Lighting
+
+		atmosphere = Instance.new("Atmosphere")
+		atmosphere.Density = 0.27
+		atmosphere.Offset = 0.2
+		atmosphere.Color = Color3.fromRGB(188, 210, 255)
+		atmosphere.Decay = Color3.fromRGB(255, 176, 190)
+		atmosphere.Glare = 0.15
+		atmosphere.Haze = 1.4
+		atmosphere.Parent = Lighting
+
+		bloom = Instance.new("BloomEffect")
+		bloom.Intensity = 0.35
+		bloom.Size = 14
+		bloom.Threshold = 1.6
+		bloom.Parent = Lighting
+
+		apply()
+		task.spawn(function()
+			while enabled and current == session do
+				task.wait(2)
+				if enabled and current == session then
+					apply()
+				end
+			end
+		end)
+	end
+
+	Graphics:Section({ Title = "Anime", Icon = "palette" })
+	Graphics:Toggle({
+		Title = "Anime Graphics",
+		Value = false,
+		Callback = function(value)
+			if value == true then
+				startGraphics()
+			else
+				stopGraphics()
+			end
+		end,
+	})
+	Graphics:Toggle({
+		Title = "Soft Glow",
+		Value = false,
+		Callback = function(value)
+			glow = value == true
+			if enabled then
+				bloom.Enabled = glow
+			end
+		end,
+	})
+end
+
+task.spawn(function()
+	while not Window.Destroyed do
+		updateHitboxes()
+		task.wait(0.2)
+	end
+	obscuraSetInvisibleWorker(false)
+	clearHitboxes()
+	SetSpeed(false)
+	SetNoclip(false)
+	setInfiniteJump(false)
+	for _, stop in ipairs(espStops) do
+		stop()
+	end
+	espGui:Destroy()
+	stopGraphics()
+end)
 
 task.spawn(function()
 	local ok, info = pcall(MarketplaceService.GetProductInfo, MarketplaceService, game.PlaceId)
