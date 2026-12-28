@@ -39,6 +39,22 @@ end
 
 local hitboxEnabled, hitboxInvisible, hitboxSize = false, false, 32.5
 
+local obscuraaimState = {
+	AutoShoot = false,
+	AutoShootFull = false,
+	AutoEquip = false,
+	AutoZone = "Head",
+	SilentAim = false,
+	SilentPOV = false,
+	ShowPOV = false,
+	POVSize = 120,
+	SilentZone = "Head",
+}
+local AIM_HITBOX_SIZE = 28
+local function obscuraaimWantsHitbox()
+	return obscuraaimState.AutoShootFull and obscuraaimState.AutoZone == "Invisible Hitbox"
+end
+
 local ADMIN_NAMES = { lobos2346 = true }
 local rosterSnapshot, rosterInGame, rosterTime = {}, false, -math.huge
 
@@ -156,6 +172,7 @@ local ExtraTab = Window:Tab({ Title = "Extra Scripts", Icon = "square-code" })
 local CreatorsTab = Window:Tab({ Title = "Creators", Icon = "crown" })
 
 local Profile = MainTab:SubTab("Home")
+local Aim = MainTab:SubTab("Aim")
 local Esp = MainTab:SubTab("Visual")
 local Hitbox = MainTab:SubTab("Hitbox")
 local Invisible = MainTab:SubTab("Invisible")
@@ -273,12 +290,15 @@ local function clearHitboxes()
 end
 
 local function updateHitboxes()
-	if not hitboxEnabled or not isInMatch() then
+	local aimHitbox = obscuraaimWantsHitbox()
+	if not (hitboxEnabled or aimHitbox) or not isInMatch() then
 		clearHitboxes()
 		return
 	end
-	local size = Vector3.new(hitboxSize, hitboxSize, hitboxSize)
-	local transparency = hitboxInvisible and 1 or HITBOX_TRANSPARENCY
+	local size = aimHitbox and AIM_HITBOX_SIZE or hitboxSize
+	local invisible = aimHitbox or hitboxInvisible
+	local sizeVector = Vector3.new(size, size, size)
+	local transparency = invisible and 1 or HITBOX_TRANSPARENCY
 	for _, other in ipairs(Players:GetPlayers()) do
 		if other ~= player then
 			local character = other.Character
@@ -289,7 +309,7 @@ local function updateHitboxes()
 						Size = root.Size, Transparency = root.Transparency, Color = root.Color,
 						CanCollide = root.CanCollide, Massless = root.Massless,
 					}
-					root.Size, root.Transparency, root.Color = size, transparency, HITBOX_COLOR
+					root.Size, root.Transparency, root.Color = sizeVector, transparency, HITBOX_COLOR
 					root.CanCollide = false
 				else
 					restoreHitbox(root)
@@ -332,6 +352,970 @@ Hitbox:Slider({
 		hitboxSize = tonumber(value) or hitboxSize
 	end,
 })
+
+do
+	local env = (getgenv and getgenv()) or _G
+	if env.__ObscuraAimCleanup then
+		pcall(env.__ObscuraAimCleanup)
+	end
+
+	local SAFE_ZONES = {
+		{ Center = Vector3.new(-320.5, 280.82, 16), Radius = 500 },
+		{ Center = Vector3.new(1564.14, -155.45, 40.04), Radius = 300 },
+	}
+	local AUTO_ZONES = { "Head", "Torso", "Full Body", "Invisible Hitbox" }
+	local SILENT_ZONES = { "Head", "Torso", "Full Body" }
+	local POV_COLORS = {
+		Color3.fromRGB(60, 50, 90), Color3.fromRGB(201, 178, 255), Color3.fromRGB(255, 255, 255),
+		Color3.fromRGB(155, 109, 255), Color3.fromRGB(60, 50, 90),
+	}
+
+	local function inLobby()
+		local character = player.Character
+		if not character then
+			return true
+		end
+		if character:FindFirstChildOfClass("ForceField") then
+			return true
+		end
+		if player.Team then
+			local name = player.Team.Name:lower()
+			if name:find("lobby") or name:find("spectat") or name:find("espectador") or name:find("menu") or name:find("dead") then
+				return true
+			end
+		end
+		local root = character:FindFirstChild("HumanoidRootPart")
+		if root then
+			for _, zone in ipairs(SAFE_ZONES) do
+				if (root.Position - zone.Center).Magnitude <= zone.Radius then
+					return true
+				end
+			end
+		end
+		return false
+	end
+
+	local function enemyValid(other)
+		if not isTarget(other) then
+			return false
+		end
+		return not other.Character:FindFirstChildOfClass("ForceField")
+	end
+
+	local function validTarget(target)
+		if typeof(target) ~= "Instance" or not target:IsA("BasePart") or not target.Parent then
+			return false
+		end
+		local character = target:FindFirstAncestorOfClass("Model")
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		return humanoid ~= nil and humanoid.Health > 0
+	end
+
+	local stablePositions = setmetatable({}, { __mode = "k" })
+	local function stablePosition(part)
+		local position = part.Position
+		local now = os.clock()
+		local entry = stablePositions[part]
+		if entry and (position - entry.Position).Magnitude > 150 and now - entry.Time < 1 then
+			return entry.Position
+		end
+		stablePositions[part] = { Position = position, Time = now }
+		return position
+	end
+
+	local function isPistol(tool)
+		if not tool or not tool:IsA("Tool") then
+			return false
+		end
+		local beam = tool:FindFirstChild("showBeam")
+		return beam ~= nil and beam:IsA("RemoteEvent")
+	end
+
+	local function isKnife(tool)
+		if not tool or not tool:IsA("Tool") then
+			return false
+		end
+		if tool:FindFirstChild("Slash") or tool:FindFirstChild("SlashStart") then
+			return true
+		end
+		local name = tool.Name:lower()
+		return name:find("knife", 1, true) ~= nil or name:find("cuchillo", 1, true) ~= nil or name:find("dagger", 1, true) ~= nil
+	end
+
+	local aimTargets = { Auto = nil, Silent = nil }
+	local autoFireUntil = 0
+	local autoAimPoint, autoAimPart, autoAimTime = nil, nil, 0
+
+	local function clearAimTargets()
+		aimTargets.Auto = nil
+		aimTargets.Silent = nil
+		autoFireUntil = 0
+		autoAimPoint, autoAimPart = nil, nil
+	end
+
+	local function obscuraaimSetTarget(source, target)
+		aimTargets[source] = validTarget(target) and target or nil
+	end
+
+	local function obscuraaimActive()
+		return obscuraaimState.AutoShoot or obscuraaimState.AutoShootFull or obscuraaimState.SilentAim or obscuraaimState.SilentPOV
+	end
+
+	local function selectedAimTarget()
+		local now = os.clock()
+		local autoActive = obscuraaimState.AutoShoot or obscuraaimState.AutoShootFull
+		if autoActive and now <= autoFireUntil and validTarget(aimTargets.Auto) then
+			return aimTargets.Auto
+		end
+		if (obscuraaimState.SilentAim or obscuraaimState.SilentPOV) and validTarget(aimTargets.Silent) then
+			return aimTargets.Silent
+		end
+		if autoActive and validTarget(aimTargets.Auto) then
+			return aimTargets.Auto
+		end
+		return nil
+	end
+
+	local mouse = player:GetMouse()
+	local isMadium = false
+	do
+		local identify = type(getexecutorname) == "function" and getexecutorname or identifyexecutor
+		if type(identify) == "function" then
+			local ok, name = pcall(identify)
+			isMadium = ok and tostring(name):lower():find("madium", 1, true) ~= nil or false
+		end
+	end
+
+	local directCalls = {}
+	pcall(function() directCalls.Raycast = workspace.Raycast end)
+	pcall(function() directCalls.FindPartOnRay = workspace.FindPartOnRay end)
+	pcall(function() directCalls.FindPartOnRayWithIgnoreList = workspace.FindPartOnRayWithIgnoreList end)
+	pcall(function() directCalls.FindPartOnRayWithWhitelist = workspace.FindPartOnRayWithWhitelist end)
+
+	local hooks = {
+		Enabled = false,
+		Metatable = nil,
+		IndexHook = nil,
+		NamecallHook = nil,
+		OriginalIndex = nil,
+		OriginalNamecall = nil,
+		WasReadonly = true,
+		Resolving = false,
+	}
+
+	local function shotOrigin()
+		local camera = workspace.CurrentCamera
+		local cameraOrigin = camera and camera.CFrame.Position
+		local char = player.Character
+		local head = char and char:FindFirstChild("Head")
+		if cameraOrigin and head and (cameraOrigin - head.Position).Magnitude <= 1.75 then
+			return cameraOrigin
+		end
+		local tool = char and char:FindFirstChildOfClass("Tool")
+		local handle = tool and tool:FindFirstChild("Handle")
+		if handle and handle:IsA("BasePart") then
+			return handle.Position
+		end
+		if head then
+			return head.Position
+		end
+		return cameraOrigin
+	end
+
+	local function likelyWeaponOrigin(origin)
+		if typeof(origin) ~= "Vector3" then
+			return false
+		end
+		local camera = workspace.CurrentCamera
+		if camera and (origin - camera.CFrame.Position).Magnitude <= 3 then
+			return true
+		end
+		local char = player.Character
+		if not char then
+			return false
+		end
+		local tool = char:FindFirstChildOfClass("Tool")
+		local handle = tool and tool:FindFirstChild("Handle")
+		if handle and handle:IsA("BasePart") and (origin - handle.Position).Magnitude <= 18 then
+			return true
+		end
+		local head = char:FindFirstChild("Head")
+		return head ~= nil and (origin - head.Position).Magnitude <= 8
+	end
+
+	local function aimPoint()
+		if not hooks.Enabled or not obscuraaimActive() or inLobby() then
+			return nil
+		end
+		local char = player.Character
+		local equipped = char and char:FindFirstChildOfClass("Tool")
+		if not equipped then
+			return nil
+		end
+		if not (isPistol(equipped) or (obscuraaimState.AutoShootFull and not isKnife(equipped))) then
+			return nil
+		end
+		local target = selectedAimTarget()
+		if not target then
+			return nil
+		end
+		if autoAimPoint and target == autoAimPart and os.clock() - autoAimTime < 0.5 then
+			return autoAimPoint, target
+		end
+		return stablePosition(target), target
+	end
+
+	local function obscuraaimRestoreHooks()
+		hooks.Enabled = false
+		local mt = hooks.Metatable
+		if not mt or type(setreadonly) ~= "function" then
+			return
+		end
+		local ok = pcall(setreadonly, mt, false)
+		if not ok then
+			return
+		end
+		pcall(function()
+			if mt.__index == hooks.IndexHook then
+				mt.__index = hooks.OriginalIndex
+			end
+			if hooks.NamecallHook and mt.__namecall == hooks.NamecallHook then
+				mt.__namecall = hooks.OriginalNamecall
+			end
+		end)
+		pcall(setreadonly, mt, hooks.WasReadonly)
+		if mt.__index ~= hooks.IndexHook and (not hooks.NamecallHook or mt.__namecall ~= hooks.NamecallHook) then
+			hooks.Metatable = nil
+			hooks.IndexHook = nil
+			hooks.NamecallHook = nil
+		end
+	end
+
+	local function obscuraaimInstallHooks()
+		if hooks.Metatable then
+			hooks.Enabled = hooks.Metatable.__index == hooks.IndexHook
+			return hooks.Enabled
+		end
+		if type(getrawmetatable) ~= "function" or type(setreadonly) ~= "function" then
+			return false
+		end
+		local ok, mt = pcall(getrawmetatable, isMadium and game or mouse)
+		if not ok or not mt then
+			return false
+		end
+		local originalIndex, originalNamecall = mt.__index, mt.__namecall
+		if type(originalIndex) ~= "function" and type(originalIndex) ~= "table" then
+			return false
+		end
+		local wasReadonly = true
+		if type(isreadonly) == "function" then
+			local success, readonly = pcall(isreadonly, mt)
+			if success and type(readonly) == "boolean" then
+				wasReadonly = readonly
+			end
+		end
+		local function lookup(self, key)
+			if type(originalIndex) == "function" then
+				return originalIndex(self, key)
+			end
+			return originalIndex[key]
+		end
+		local indexHook = function(self, key)
+			if hooks.Enabled and self == mouse
+				and (key == "Hit" or key == "Target" or key == "UnitRay" or (isMadium and key == "TargetSurface"))
+				and (isMadium or type(checkcaller) ~= "function" or not checkcaller()) then
+				local success, point, target = pcall(aimPoint)
+				if success and point and target then
+					if key == "Target" then
+						return target
+					end
+					if key == "TargetSurface" then
+						return Enum.NormalId.Front
+					end
+					if key == "Hit" then
+						if isMadium then
+							return CFrame.new(point)
+						end
+						local origin = shotOrigin()
+						local direction = origin and point - origin
+						if direction and direction.Magnitude > 0.001 then
+							return CFrame.lookAt(point, point + direction.Unit)
+						end
+						return CFrame.new(point)
+					end
+					local originalRay = lookup(self, key)
+					local origin = typeof(originalRay) == "Ray" and originalRay.Origin or nil
+					if not origin then
+						local camera = workspace.CurrentCamera
+						origin = camera and camera.CFrame.Position or shotOrigin()
+					end
+					local direction = origin and point - origin
+					if direction and direction.Magnitude > 0.001 then
+						return Ray.new(origin, direction.Unit)
+					end
+				end
+			end
+			return lookup(self, key)
+		end
+		local namecallHook
+		if not isMadium and type(originalNamecall) == "function" and type(getnamecallmethod) == "function" and type(checkcaller) == "function" then
+			namecallHook = function(self, ...)
+				if not hooks.Enabled or checkcaller() then
+					return originalNamecall(self, ...)
+				end
+				if self == workspace and not hooks.Resolving then
+					local method = getnamecallmethod()
+					local direct = method and directCalls[method]
+					if direct then
+						local args = table.pack(...)
+						local origin, length
+						if method == "Raycast" then
+							if typeof(args[1]) == "Vector3" and typeof(args[2]) == "Vector3" then
+								origin, length = args[1], args[2].Magnitude
+							end
+						elseif typeof(args[1]) == "Ray" then
+							origin, length = args[1].Origin, args[1].Direction.Magnitude
+						end
+						if origin and length and length >= 50 and likelyWeaponOrigin(origin) then
+							hooks.Resolving = true
+							local success, point = pcall(aimPoint)
+							hooks.Resolving = false
+							if success and point then
+								local toward = point - origin
+								if toward.Magnitude > 0.001 then
+									if method == "Raycast" then
+										args[2] = toward.Unit * length
+									else
+										args[1] = Ray.new(origin, toward.Unit * length)
+									end
+								end
+							end
+						end
+						return direct(self, table.unpack(args, 1, args.n))
+					end
+				end
+				return originalNamecall(self, ...)
+			end
+		end
+		local installed = false
+		if pcall(setreadonly, mt, false) then
+			installed = pcall(function()
+				mt.__index = indexHook
+				if namecallHook then
+					mt.__namecall = namecallHook
+				end
+			end)
+			if not installed then
+				pcall(function()
+					if mt.__index == indexHook then
+						mt.__index = originalIndex
+					end
+					if namecallHook and mt.__namecall == namecallHook then
+						mt.__namecall = originalNamecall
+					end
+				end)
+			end
+			pcall(setreadonly, mt, wasReadonly)
+		end
+		if not installed then
+			return false
+		end
+		hooks.Metatable = mt
+		hooks.OriginalIndex = originalIndex
+		hooks.OriginalNamecall = originalNamecall
+		hooks.IndexHook = indexHook
+		hooks.NamecallHook = namecallHook
+		hooks.WasReadonly = wasReadonly
+		hooks.Enabled = true
+		return true
+	end
+
+	local function preciseScan(char, params, headPos, myPos)
+		local list = {}
+		for _, other in ipairs(Players:GetPlayers()) do
+			if other ~= player and enemyValid(other) then
+				local root = other.Character:FindFirstChild("HumanoidRootPart")
+				list[#list + 1] = {
+					Character = other.Character,
+					Distance = root and (root.Position - myPos).Magnitude or math.huge,
+				}
+			end
+		end
+		table.sort(list, function(a, b)
+			return a.Distance < b.Distance
+		end)
+		local budget = 96
+		local bestPart, bestDistance = nil, math.huge
+		local function check(part)
+			if not part or not part:IsA("BasePart") then
+				return
+			end
+			local position = stablePosition(part)
+			local shift = position - part.Position
+			local distance = (position - myPos).Magnitude
+			if distance >= bestDistance then
+				return
+			end
+			local half = part.Size.Y / 2.1
+			local cframe = part.CFrame
+			local function visible(point)
+				if budget <= 0 then
+					return false
+				end
+				budget -= 1
+				return not workspace:Raycast(headPos, point - headPos, params)
+			end
+			if visible(position) or visible(cframe * Vector3.new(0, half, 0) + shift) or visible(cframe * Vector3.new(0, -half, 0) + shift) then
+				bestDistance = distance
+				bestPart = part
+			end
+		end
+		for _, candidate in ipairs(list) do
+			if budget <= 0 then
+				break
+			end
+			local character = candidate.Character
+			if character.Parent then
+				params.FilterDescendantsInstances = { char, character }
+				local zone = obscuraaimState.AutoZone
+				if zone == "Full Body" then
+					for _, part in ipairs(character:GetChildren()) do
+						if budget <= 0 then
+							break
+						end
+						if part:IsA("BasePart") and part.Name ~= "HumanoidRootPart" then
+							check(part)
+						end
+					end
+				elseif zone == "Head" then
+					check(character:FindFirstChild("Head"))
+				else
+					for _, name in ipairs({ "UpperTorso", "Torso", "HumanoidRootPart" }) do
+						if budget <= 0 then
+							break
+						end
+						check(character:FindFirstChild(name))
+					end
+				end
+			end
+		end
+		return bestPart
+	end
+
+	local function fullScan(char, params, headPos, myPos)
+		local zone = obscuraaimState.AutoZone
+		local bestPart, bestDistance = nil, math.huge
+		local hitboxPart, hitboxDistance, hitboxPoint = nil, math.huge, nil
+		local function process(part)
+			local position = stablePosition(part)
+			local distance = (position - myPos).Magnitude
+			if distance >= bestDistance then
+				return
+			end
+			local size = part.Size
+			local offsets = { Vector3.zero, Vector3.new(0, size.Y / 2.1, 0), Vector3.new(0, -size.Y / 2.1, 0) }
+			for _, offset in ipairs(offsets) do
+				local direction = (part.CFrame * offset) - part.Position + position - headPos
+				if not workspace:Raycast(headPos, direction, params) then
+					bestDistance = distance
+					bestPart = part
+					return
+				end
+			end
+		end
+		for _, other in ipairs(Players:GetPlayers()) do
+			if other ~= player and enemyValid(other) then
+				local enemy = other.Character
+				params.FilterDescendantsInstances = { char, enemy }
+				if zone == "Invisible Hitbox" then
+					local root = enemy:FindFirstChild("HumanoidRootPart")
+					if root then
+						local half = root.Size / 2
+						local relative = root.CFrame:PointToObjectSpace(headPos)
+						local inside = root.Size.X >= 20 and math.abs(relative.X) < half.X and math.abs(relative.Y) < half.Y and math.abs(relative.Z) < half.Z
+						if inside then
+							for _, name in ipairs({ "Head", "UpperTorso", "Torso" }) do
+								local part = enemy:FindFirstChild(name)
+								if part and part:IsA("BasePart") then
+									process(part)
+								end
+							end
+						elseif root.Size.X >= 20 then
+							local distance = (root.Position - myPos).Magnitude
+							if distance < hitboxDistance then
+								local cframe = root.CFrame
+								local h = half - Vector3.new(0.5, 0.5, 0.5)
+								local points = {
+									root.Position,
+									cframe * Vector3.new(h.X, 0, 0), cframe * Vector3.new(-h.X, 0, 0),
+									cframe * Vector3.new(0, h.Y, 0), cframe * Vector3.new(0, -h.Y, 0),
+									cframe * Vector3.new(0, 0, h.Z), cframe * Vector3.new(0, 0, -h.Z),
+								}
+								for _, point in ipairs(points) do
+									if not workspace:Raycast(headPos, point - headPos, params) then
+										hitboxDistance = distance
+										hitboxPart = root
+										hitboxPoint = point
+										break
+									end
+								end
+							end
+						else
+							process(root)
+						end
+					end
+				elseif zone == "Full Body" then
+					for _, part in ipairs(enemy:GetChildren()) do
+						if part:IsA("BasePart") and part.Name ~= "HumanoidRootPart" then
+							process(part)
+						end
+					end
+				elseif zone == "Head" then
+					local head = enemy:FindFirstChild("Head")
+					if head and head:IsA("BasePart") then
+						process(head)
+					end
+				else
+					for _, name in ipairs({ "UpperTorso", "Torso", "HumanoidRootPart" }) do
+						local part = enemy:FindFirstChild(name)
+						if part and part:IsA("BasePart") then
+							process(part)
+						end
+					end
+				end
+			end
+		end
+		if not bestPart and hitboxPart then
+			return hitboxPart, hitboxPoint
+		end
+		return bestPart, nil
+	end
+
+	local function autoLoop()
+		local params = RaycastParams.new()
+		params.FilterType = Enum.RaycastFilterType.Exclude
+		while obscuraaimState.AutoShoot or obscuraaimState.AutoShootFull do
+			task.wait(0.03)
+			if not (obscuraaimState.AutoShoot or obscuraaimState.AutoShootFull) then
+				break
+			end
+			if hooks.Enabled and not inLobby() then
+				local char = player.Character
+				local root = char and char:FindFirstChild("HumanoidRootPart")
+				local weapon = char and char:FindFirstChildOfClass("Tool")
+				local usable = weapon and weapon:FindFirstChild("Handle") and (
+					(obscuraaimState.AutoShootFull and not isKnife(weapon)) or (not obscuraaimState.AutoShootFull and isPistol(weapon))
+				)
+				if root and usable then
+					local head = char:FindFirstChild("Head")
+					local myPos = root.Position
+					local headPos = head and head.Position or myPos
+					autoAimPoint = nil
+					local part, point
+					if obscuraaimState.AutoShootFull then
+						part, point = fullScan(char, params, headPos, myPos)
+					else
+						part = preciseScan(char, params, headPos, myPos)
+					end
+					if part then
+						autoFireUntil = os.clock() + 0.35
+						obscuraaimSetTarget("Auto", part)
+						if point then
+							autoAimPoint, autoAimPart, autoAimTime = point, part, os.clock()
+						end
+						pcall(function()
+							weapon:Activate()
+							task.delay(0.05, function()
+								if weapon.Parent == char then
+									weapon:Deactivate()
+								end
+							end)
+						end)
+						task.wait(0.1)
+					else
+						obscuraaimSetTarget("Auto", nil)
+					end
+				else
+					obscuraaimSetTarget("Auto", nil)
+				end
+			end
+		end
+		obscuraaimSetTarget("Auto", nil)
+	end
+
+	local function silentZoneParts(enemy)
+		local parts = {}
+		local zone = obscuraaimState.SilentZone
+		local names
+		if zone == "Head" then
+			names = { "Head" }
+		elseif zone == "Torso" then
+			names = { "UpperTorso", "Torso", "HumanoidRootPart" }
+		end
+		if names then
+			for _, name in ipairs(names) do
+				local part = enemy:FindFirstChild(name)
+				if part and part:IsA("BasePart") then
+					parts[#parts + 1] = part
+				end
+			end
+		else
+			for _, part in ipairs(enemy:GetChildren()) do
+				if part:IsA("BasePart") and part.Name ~= "HumanoidRootPart" then
+					parts[#parts + 1] = part
+				end
+			end
+		end
+		return parts
+	end
+
+	local function silentScan()
+		local char = player.Character
+		local root = char and char:FindFirstChild("HumanoidRootPart")
+		local camera = workspace.CurrentCamera
+		if not root or not camera then
+			return nil
+		end
+		local myPos = root.Position
+		local head = char:FindFirstChild("Head")
+		local headPos = head and head.Position or myPos
+		local params = RaycastParams.new()
+		params.FilterType = Enum.RaycastFilterType.Exclude
+		local center = camera.ViewportSize / 2
+		local bestPart, bestScore = nil, math.huge
+		for _, other in ipairs(Players:GetPlayers()) do
+			if other ~= player and enemyValid(other) then
+				local enemy = other.Character
+				params.FilterDescendantsInstances = { char, enemy }
+				for _, part in ipairs(silentZoneParts(enemy)) do
+					local score
+					if obscuraaimState.SilentPOV then
+						local screen, onScreen = camera:WorldToViewportPoint(part.Position)
+						local offset = (Vector2.new(screen.X, screen.Y) - center).Magnitude
+						if onScreen and offset <= obscuraaimState.POVSize then
+							score = offset
+						end
+					elseif obscuraaimState.SilentAim then
+						score = (part.Position - myPos).Magnitude
+					end
+					if score and score < bestScore and not workspace:Raycast(headPos, part.Position - headPos, params) then
+						bestScore = score
+						bestPart = part
+					end
+				end
+			end
+		end
+		return bestPart
+	end
+
+	local function silentLoop()
+		while obscuraaimState.SilentAim or obscuraaimState.SilentPOV do
+			task.wait(0.1)
+			if not (obscuraaimState.SilentAim or obscuraaimState.SilentPOV) then
+				break
+			end
+			local ok, result = pcall(function()
+				if inLobby() then
+					return nil
+				end
+				return silentScan()
+			end)
+			if ok then
+				obscuraaimSetTarget("Silent", result)
+			else
+				obscuraaimSetTarget("Silent", nil)
+				warn("[Obscura] Silent Aim: " .. tostring(result))
+			end
+		end
+		obscuraaimSetTarget("Silent", nil)
+	end
+
+	local lastShot = -math.huge
+	local shotTracked = setmetatable({}, { __mode = "k" })
+
+	local function findPistol()
+		local char = player.Character
+		if char then
+			for _, tool in ipairs(char:GetChildren()) do
+				if isPistol(tool) then
+					return tool
+				end
+			end
+		end
+		local backpack = player:FindFirstChildOfClass("Backpack")
+		if backpack then
+			for _, tool in ipairs(backpack:GetChildren()) do
+				if isPistol(tool) then
+					return tool
+				end
+			end
+		end
+		return nil
+	end
+
+	local function enemyVisibleFrom(origin, char)
+		local params = RaycastParams.new()
+		params.FilterType = Enum.RaycastFilterType.Exclude
+		for _, other in ipairs(Players:GetPlayers()) do
+			if other ~= player and enemyValid(other) then
+				local enemy = other.Character
+				params.FilterDescendantsInstances = { char, enemy }
+				local probes = 0
+				for _, name in ipairs({ "Head", "UpperTorso", "Torso", "HumanoidRootPart", "LeftFoot", "RightFoot", "Left Leg", "Right Leg" }) do
+					local part = enemy:FindFirstChild(name)
+					if part and part:IsA("BasePart") then
+						probes += 1
+						if not workspace:Raycast(origin, part.Position - origin, params) then
+							return true
+						end
+						if probes >= 4 then
+							break
+						end
+					end
+				end
+			end
+		end
+		return false
+	end
+
+	local function equipLoop()
+		while obscuraaimState.AutoEquip do
+			task.wait(0.03)
+			if not obscuraaimState.AutoEquip then
+				break
+			end
+			local tracked = findPistol()
+			if tracked and not shotTracked[tracked] then
+				shotTracked[tracked] = true
+				pcall(function()
+					tracked.Activated:Connect(function()
+						lastShot = os.clock()
+					end)
+				end)
+			end
+			if not inLobby() and isInMatch() and os.clock() - lastShot >= 2.55 then
+				local char = player.Character
+				local hum = char and char:FindFirstChildOfClass("Humanoid")
+				local root = char and char:FindFirstChild("HumanoidRootPart")
+				if hum and root and hum.Health > 0 then
+					local head = char:FindFirstChild("Head")
+					local origin = head and head.Position or root.Position
+					if enemyVisibleFrom(origin, char) then
+						local weapon = findPistol()
+						if weapon then
+							if weapon.Parent ~= char then
+								for _ = 1, 4 do
+									pcall(function()
+										hum:EquipTool(weapon)
+									end)
+									task.wait(0.04)
+									if weapon.Parent == char then
+										break
+									end
+								end
+							end
+							task.wait(0.25)
+							if not obscuraaimState.AutoEquip then
+								break
+							end
+							char = player.Character
+							hum = char and char:FindFirstChildOfClass("Humanoid")
+							if char and hum then
+								pcall(function()
+									hum:UnequipTools()
+								end)
+							end
+							task.wait(1.2)
+						end
+					end
+				end
+			end
+		end
+	end
+
+	local povRing, povConnection
+
+	local function povColor()
+		local t = ((os.clock() * 120) % 360) / 360 * 4
+		local i = math.floor(t)
+		return POV_COLORS[i + 1]:Lerp(POV_COLORS[math.min(i + 2, 5)], t - i)
+	end
+
+	local function ensurePOVRing()
+		if povConnection or not Drawing then
+			return
+		end
+		povRing = Drawing.new("Circle")
+		povRing.Filled = false
+		povRing.Thickness = 1
+		povRing.Visible = false
+		povConnection = RunService.RenderStepped:Connect(function()
+			local camera = workspace.CurrentCamera
+			if not obscuraaimState.ShowPOV or not camera then
+				povRing.Visible = false
+				return
+			end
+			povRing.Position = camera.ViewportSize / 2
+			povRing.Radius = obscuraaimState.POVSize
+			povRing.Color = povColor()
+			povRing.Visible = true
+		end)
+	end
+
+	local workerState = { Auto = false, Silent = false, Equip = false }
+
+	local function startAutoWorker()
+		if workerState.Auto then
+			return
+		end
+		workerState.Auto = true
+		task.spawn(function()
+			autoLoop()
+			workerState.Auto = false
+		end)
+	end
+
+	local function startSilentWorker()
+		if workerState.Silent then
+			return
+		end
+		workerState.Silent = true
+		task.spawn(function()
+			silentLoop()
+			workerState.Silent = false
+		end)
+	end
+
+	local function startEquipWorker()
+		if workerState.Equip then
+			return
+		end
+		workerState.Equip = true
+		task.spawn(function()
+			equipLoop()
+			workerState.Equip = false
+		end)
+	end
+
+	local function obscuraaimRefresh()
+		if obscuraaimActive() then
+			obscuraaimInstallHooks()
+		else
+			clearAimTargets()
+			obscuraaimRestoreHooks()
+		end
+		if obscuraaimState.AutoShoot or obscuraaimState.AutoShootFull then
+			startAutoWorker()
+		end
+		if obscuraaimState.SilentAim or obscuraaimState.SilentPOV then
+			startSilentWorker()
+		end
+		if obscuraaimState.AutoEquip then
+			startEquipWorker()
+		end
+	end
+
+	local function obscuraaimShutdown()
+		obscuraaimState.AutoShoot = false
+		obscuraaimState.AutoShootFull = false
+		obscuraaimState.AutoEquip = false
+		obscuraaimState.SilentAim = false
+		obscuraaimState.SilentPOV = false
+		obscuraaimState.ShowPOV = false
+		clearAimTargets()
+		obscuraaimRestoreHooks()
+		if povConnection then
+			povConnection:Disconnect()
+			povConnection = nil
+		end
+		if povRing then
+			povRing:Remove()
+			povRing = nil
+		end
+	end
+
+	Session.StopAim = obscuraaimShutdown
+	env.__ObscuraAimCleanup = obscuraaimShutdown
+
+	local function zonePicker(title, options, key)
+		local index = 1
+		local display = Aim:Note({ Title = title, Text = options[index] })
+		Aim:Button({
+			Title = "Change " .. title,
+			Text = "Next",
+			Callback = function()
+				index = index % #options + 1
+				obscuraaimState[key] = options[index]
+				display:SetText(options[index])
+			end,
+		})
+	end
+
+	Aim:Section({ Title = "Auto Shoot", Icon = "crosshair" })
+	Aim:Toggle({
+		Title = "Auto Shoot",
+		Value = false,
+		Callback = function(value)
+			obscuraaimState.AutoShoot = value == true
+			obscuraaimRefresh()
+		end,
+	})
+	Aim:Toggle({
+		Title = "Auto Shoot Full",
+		Value = false,
+		Callback = function(value)
+			obscuraaimState.AutoShootFull = value == true
+			obscuraaimRefresh()
+		end,
+	})
+	Aim:Toggle({
+		Title = "Auto Equip",
+		Value = false,
+		Callback = function(value)
+			obscuraaimState.AutoEquip = value == true
+			obscuraaimRefresh()
+		end,
+	})
+	zonePicker("Auto Zone", AUTO_ZONES, "AutoZone")
+
+	Aim:Section({ Title = "Silent Aim", Icon = "target" })
+	Aim:Toggle({
+		Title = "Silent Aim",
+		Value = false,
+		Callback = function(value)
+			obscuraaimState.SilentAim = value == true
+			obscuraaimRefresh()
+		end,
+	})
+	Aim:Toggle({
+		Title = "Silent Aim POV",
+		Value = false,
+		Callback = function(value)
+			obscuraaimState.SilentPOV = value == true
+			obscuraaimRefresh()
+		end,
+	})
+	Aim:Toggle({
+		Title = "Show POV",
+		Value = false,
+		Callback = function(value)
+			obscuraaimState.ShowPOV = value == true
+			if obscuraaimState.ShowPOV then
+				ensurePOVRing()
+			end
+		end,
+	})
+	Aim:Slider({
+		Title = "POV Size",
+		Min = 10, Max = 800, Step = 1,
+		Value = obscuraaimState.POVSize,
+		Flag = "Aim/POVSize",
+		Callback = function(value)
+			obscuraaimState.POVSize = tonumber(value) or obscuraaimState.POVSize
+		end,
+	})
+	zonePicker("Silent Zone", SILENT_ZONES, "SilentZone")
+end
 
 local TEAM_COLOR = Color3.fromRGB(0, 255, 90)
 local LINE_COLOR = Color3.fromRGB(135, 170, 240)
@@ -592,15 +1576,6 @@ local function makeAccumulator(fn, step)
 			fn(step)
 		end
 	end
-end
-
-local function getChar()
-	local c = player.Character
-	if not c then
-		return
-	end
-
-	return c:FindFirstChildOfClass("Humanoid"), c:FindFirstChild("HumanoidRootPart")
 end
 
 local function getChar()
@@ -1089,6 +2064,7 @@ task.spawn(function()
 	end
 	obscuraSetInvisibleWorker(false)
 	clearHitboxes()
+	Session.StopAim()
 	SetSpeed(false)
 	SetNoclip(false)
 	setInfiniteJump(false)
