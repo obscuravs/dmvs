@@ -37,6 +37,107 @@ function Session.Spawn(callback, ...)
 	return task.spawn(callback, ...)
 end
 
+local HttpService = game:GetService("HttpService")
+local CONFIG_FOLDER = "ObscuraAE_Config"
+local CONFIG_FILE = CONFIG_FOLDER .. "/autoload.json"
+local Persist = { Items = {}, Order = {}, Data = nil, AutoSave = true, Ready = false, Loading = false, Dirty = false, DirtyAt = 0 }
+local persistLastValue = {}
+
+pcall(function()
+    if isfolder and makefolder and not isfolder(CONFIG_FOLDER) then
+        makefolder(CONFIG_FOLDER)
+    end
+    if isfile and readfile and isfile(CONFIG_FILE) then
+        local decoded = HttpService:JSONDecode(readfile(CONFIG_FILE))
+        if type(decoded) == "table" then
+            Persist.Data = decoded
+        end
+    end
+end)
+Persist.AutoSave = not (type(Persist.Data) == "table" and Persist.Data.AutoSave == false)
+
+local function persistMark()
+    if not Persist.Loading then
+        Persist.Dirty = true
+        Persist.DirtyAt = os.clock()
+    end
+end
+
+local function persistRegister(key, getter, setter)
+    if not Persist.Items[key] then
+        Persist.Order[#Persist.Order + 1] = key
+    end
+    Persist.Items[key] = { Get = getter, Set = setter }
+end
+
+local function persistSave()
+    if not Persist.Ready or not writefile then
+        return false
+    end
+    local values = {}
+    if Persist.AutoSave then
+        for _, key in ipairs(Persist.Order) do
+            local ok, value = pcall(Persist.Items[key].Get)
+            if ok and value ~= nil then
+                values[key] = value
+            end
+        end
+    end
+    local ok, encoded = pcall(HttpService.JSONEncode, HttpService, { AutoSave = Persist.AutoSave, Values = values })
+    if not ok then
+        return false
+    end
+    local written = pcall(writefile, CONFIG_FILE, encoded)
+    if written then
+        Persist.Dirty = false
+    end
+    return written
+end
+
+local function persistTab(tab)
+    for _, method in ipairs({ "Toggle", "Slider" }) do
+        local original = tab[method]
+        if type(original) == "function" then
+            tab[method] = function(self, options, ...)
+                local title = options.Title
+                local callback = options.Callback
+                local initial = options.Value
+                options.Callback = function(value)
+                    if title then
+                        persistLastValue[title] = value
+                    end
+                    persistMark()
+                    if callback then
+                        return callback(value)
+                    end
+                end
+                local element = original(self, options, ...)
+                if title and not Persist.Items[title] then
+                    persistRegister(title, function()
+                        local value = persistLastValue[title]
+                        if value == nil then
+                            value = initial
+                        end
+                        return value
+                    end, function(value)
+                        if type(value) ~= (method == "Toggle" and "boolean" or "number") then
+                            return
+                        end
+                        persistLastValue[title] = value
+                        if element then
+                            pcall(function() element:Set(value, true) end)
+                        end
+                        if callback then
+                            callback(value)
+                        end
+                    end)
+                end
+                return element
+            end
+        end
+    end
+end
+
 local hitboxEnabled, hitboxInvisible, hitboxSize = false, false, 32.5
 
 local obscuraaimState = {
@@ -179,6 +280,10 @@ local Invisible = MainTab:SubTab("Invisible")
 local Movement = MainTab:SubTab("Cheats")
 local Developers = CreatorsTab:SubTab("View Creators")
 local Graphics = ExtraTab:SubTab("Graphics")
+local Sounds = ExtraTab:SubTab("Sounds")
+for _, tab in ipairs({ Profile, Aim, Esp, Hitbox, Invisible, Movement, Graphics, Sounds }) do
+    persistTab(tab)
+end
 
 Profile:Section({ Title = "Information", Icon = "user" })
 local GAME_IMAGE = "rbxthumb://type=GameIcon&id=" .. game.GameId .. "&w=420&h=420"
@@ -220,6 +325,20 @@ Profile:Button({
 	end,
 })
 
+Profile:Section({ Title = "Config", Icon = "save" })
+Profile:Toggle({
+    Title = "Auto-save config",
+    Value = Persist.AutoSave,
+    Callback = function(value)
+        value = value == true
+        if Persist.AutoSave == value then
+            return
+        end
+        Persist.AutoSave = value
+        Persist.Dirty = true
+        persistSave()
+    end,
+})
 local developersBody = Developers:Section({ Title = "Developers", Icon = "users" }):_body()
 local row = Instance.new("Frame")
 row.Size = UDim2.new(1, 0, 0, 172)
@@ -1240,6 +1359,18 @@ do
 	local function zonePicker(title, options, key)
 		local index = 1
 		local display = Aim:Note({ Title = title, Text = options[index] })
+        persistRegister(key, function()
+            return obscuraaimState[key]
+        end, function(value)
+            for i, option in ipairs(options) do
+                if option == value then
+                    index = i
+                    obscuraaimState[key] = value
+                    display:SetText(value)
+                    return
+                end
+            end
+        end)
 		Aim:Button({
 			Title = "Change " .. title,
 			Text = "Next",
@@ -1247,6 +1378,7 @@ do
 				index = index % #options + 1
 				obscuraaimState[key] = options[index]
 				display:SetText(options[index])
+                persistMark()
 			end,
 		})
 	end
@@ -1315,6 +1447,676 @@ do
 		end,
 	})
 	zonePicker("Silent Zone", SILENT_ZONES, "SilentZone")
+end
+
+do
+    local SoundService = game:GetService("SoundService")
+    local SHOT_SOUNDS = {
+        { Name = "Revolver", Id = "680140087" },
+        { Name = "Anime Magic", Id = "109296938403067" },
+        { Name = "Laser", Id = "4400449399" },
+    }
+    local SHOT_KEYWORDS = { "fire", "shoot", "shot", "gun", "burst", "muzzle", "rifle", "pistol", "firing" }
+    local shotEnabled = false
+    local shotIndex = 1
+    local lastShotTime = 0
+    local connections = {}
+    local hooked = setmetatable({}, { __mode = "k" })
+    local originalVolumes = {}
+
+    local shotPlayer = Instance.new("Sound")
+    shotPlayer.Name = "ObscuraShotSound"
+    shotPlayer.Looped = false
+    shotPlayer.Volume = 1
+    shotPlayer.Parent = SoundService
+
+    local function isShotSound(sound)
+        if not sound:IsA("Sound") or sound == shotPlayer then
+            return false
+        end
+        local name = string.lower(sound.Name)
+        for _, keyword in ipairs(SHOT_KEYWORDS) do
+            if string.find(name, keyword, 1, true) then
+                return true
+            end
+        end
+        return false
+    end
+
+    local function playShot()
+        if not shotEnabled then
+            return
+        end
+        local now = os.clock()
+        if now - lastShotTime < 0.05 then
+            return
+        end
+        lastShotTime = now
+        shotPlayer:Stop()
+        shotPlayer.SoundId = "rbxassetid://" .. SHOT_SOUNDS[shotIndex].Id
+        shotPlayer:Play()
+        task.delay(1.5, function()
+            if shotPlayer.Playing and os.clock() - lastShotTime >= 1.4 then
+                shotPlayer:Stop()
+            end
+        end)
+    end
+
+    local function watchSound(sound)
+        if hooked[sound] or not isShotSound(sound) then
+            return
+        end
+        hooked[sound] = true
+        originalVolumes[sound] = sound.Volume
+        sound.Volume = 0
+        table.insert(connections, sound.Played:Connect(function()
+            if shotEnabled then
+                sound.Volume = 0
+                playShot()
+            end
+        end))
+    end
+
+    local function watchContainer(container)
+        if not container then
+            return
+        end
+        for _, descendant in ipairs(container:GetDescendants()) do
+            watchSound(descendant)
+        end
+        table.insert(connections, container.DescendantAdded:Connect(watchSound))
+    end
+
+    local function restoreSounds()
+        for sound, volume in pairs(originalVolumes) do
+            if sound.Parent then
+                sound.Volume = volume
+            end
+        end
+        table.clear(originalVolumes)
+        table.clear(hooked)
+    end
+
+    local function disconnectAll()
+        for _, connection in ipairs(connections) do
+            connection:Disconnect()
+        end
+        table.clear(connections)
+    end
+
+    local function setShotEnabled(value)
+        shotEnabled = value == true
+        disconnectAll()
+        restoreSounds()
+        shotPlayer:Stop()
+        if not shotEnabled then
+            return
+        end
+        watchContainer(player.Character)
+        watchContainer(player:FindFirstChildOfClass("Backpack"))
+        table.insert(connections, player.CharacterAdded:Connect(watchContainer))
+        table.insert(connections, player.ChildAdded:Connect(function(child)
+            if child:IsA("Backpack") then
+                watchContainer(child)
+            end
+        end))
+    end
+
+    Sounds:Section({ Title = "Shot Sound", Icon = "volume-2" })
+    Sounds:Toggle({
+        Title = "Shot Sound",
+        Value = false,
+        Callback = setShotEnabled,
+    })
+    local shotNote = Sounds:Note({ Title = "Selected Sound", Text = SHOT_SOUNDS[shotIndex].Name })
+    local function setShotIndex(index)
+        shotIndex = index
+        shotNote:SetText(SHOT_SOUNDS[index].Name)
+    end
+    Sounds:Button({
+        Title = "Change Shot Sound",
+        Text = "Next",
+        Callback = function()
+            setShotIndex(shotIndex % #SHOT_SOUNDS + 1)
+            persistMark()
+        end,
+    })
+    persistRegister("ShotSoundIndex", function()
+        return shotIndex
+    end, function(value)
+        if type(value) == "number" and SHOT_SOUNDS[value] then
+            setShotIndex(value)
+        end
+    end)
+end
+
+local obscuraAnimCleanup = nil
+do
+	local animacionActualActiva, misAnimacionesOriginales = nil, nil
+	local nexvyrStartAnimationWorker, nexvyrRestoreRealAnims
+	local Anims = ExtraTab:SubTab("Animations")
+	local animationData = {
+		["Old School"] = {
+			Walk = 10921244891,
+			Run = 10921240218,
+			Jump = 10921242013,
+			Fall = 10921241244,
+			SwimIdle = 10921244018,
+			Swim = 10921243048,
+			Idle = 10921230744,
+			Idle2 = 10921232093,
+			Climb = 10921229866
+		}, ["Adidas Sports"] = {
+			Walk = 18537392113,
+			Run = 18537384940,
+			Jump = 18537380791,
+			Fall = 18537367238,
+			SwimIdle = 18537387180,
+			Swim = 18537389531,
+			Idle = 18537376492,
+			Idle2 = 18537371272,
+			Climb = 18537363391
+		}, ["Adidas Community"] = {
+			Walk = 122150855457006,
+			Run = 82598234841035,
+			Jump = 75290611992385,
+			Fall = 98600215928904,
+			SwimIdle = 109346520324160,
+			Swim = 133308483266208,
+			Idle = 122257458498464,
+			Idle2 = 102357151005774,
+			Climb = 88763136693023
+		}, ["Adidas Aura"] = {
+			Walk = 83842218823011,
+			Run = 118320322718866,
+			Jump = 109996626521204,
+			Fall = 95603166884636,
+			SwimIdle = 94922130551805,
+			Swim = 134530128383903,
+			Idle = 110211186840347,
+			Idle2 = 114191137265065,
+			Climb = 97824616490448
+		}, ["Wicked Popular"] = {
+			Walk = 92072849924640,
+			Run = 72301599441680,
+			Jump = 104325245285198,
+			Fall = 121152442762481,
+			Idle = 118832222982049,
+			Idle2 = 76049494037641,
+			SwimIdle = 113199415118199,
+			Swim = 99384245425157,
+			Climb = 131326830509784
+		}, ["Elder"] = {
+			Walk = 10921111375,
+			Run = 10921104374,
+			Jump = 10921107367,
+			Fall = 10921105765,
+			SwimIdle = 10921110146,
+			Swim = 10921108971,
+			Idle = 10921101664,
+			Idle2 = 10921102574,
+			Climb = 10921100400
+		}, ["Zombie"] = {
+			Walk = 10921355261,
+			Run = 616163682,
+			Jump = 10921351278,
+			Fall = 10921350320,
+			SwimIdle = 10921353442,
+			Swim = 10921352344,
+			Idle = 10921344533,
+			Idle2 = 10921345304,
+			Climb = 10921343576
+		}, ["Mage"] = {
+			Walk = 10921152678,
+			Run = 10921148209,
+			Jump = 10921149743,
+			Fall = 10921148939,
+			SwimIdle = 10921151661,
+			Swim = 10921150788,
+			Idle = 10921144709,
+			Idle2 = 10921145797,
+			Climb = 10921143404
+		}, ["Catwalk Glam"] = {
+			Walk = 109168724482748,
+			Run = 81024476153754,
+			Jump = 116936326516985,
+			Fall = 92294537340807,
+			SwimIdle = 98854111361360,
+			Swim = 134591743181628,
+			Idle = 133806214992291,
+			Idle2 = 94970088341563,
+			Climb = 119377220967554
+		}, ["Astronaut"] = {
+			Walk = 10921046031,
+			Run = 10921039308,
+			Jump = 10921042494,
+			Fall = 10921040576,
+			SwimIdle = 10921045006,
+			Swim = 10921044000,
+			Idle = 10921034824,
+			Idle2 = 10921036806,
+			Climb = 10921032124
+		}, ['Wicked "Dancing Through Life"'] = {
+			Walk = 73718308412641,
+			Run = 135515454877967,
+			Jump = 78508480717326,
+			Fall = 78147885297412,
+			SwimIdle = 129183123083281,
+			Swim = 110657013921774,
+			Idle = 92849173543269,
+			Idle2 = 132238900951109,
+			Climb = 129447497744818
+		}, ["Werewolf"] = {
+			Walk = 10921342074,
+			Run = 10921336997,
+			Fall = 10921337907,
+			SwimIdle = 10921341319,
+			Swim = 10921340419,
+			Idle = 10921330408,
+			Idle2 = 10921333667,
+			Climb = 10921329322
+		}, ["Superhero"] = {
+			Walk = 10921298616,
+			Run = 10921291831,
+			Jump = 10921294559,
+			Fall = 10921293273,
+			SwimIdle = 10921297391,
+			Swim = 10921295495,
+			Idle = 10921288909,
+			Idle2 = 10921290167,
+			Climb = 10921286911
+		}, ["Toy"] = {
+			Walk = 10921312010,
+			Run = 10921306285,
+			Jump = 10921308158,
+			Fall = 10921307241,
+			SwimIdle = 10921310341,
+			Swim = 10921309319,
+			Idle = 10921301576,
+			Climb = 10921300839
+		}, ["No Boundaries"] = {
+			Walk = 18747074203,
+			Run = 18747070484,
+			Jump = 18747069148,
+			Fall = 18747062535,
+			SwimIdle = 18747071682,
+			Swim = 18747073181,
+			Idle = 18747067405,
+			Idle2 = 18747063918,
+			Climb = 18747060903
+		}, ["NFL"] = {
+			Walk = 110358958299415,
+			Run = 117333533048078,
+			Jump = 119846112151352,
+			Fall = 129773241321032,
+			SwimIdle = 79090109939093,
+			Swim = 132697394189921,
+			Idle = 92080889861410,
+			Idle2 = 74451233229259,
+			Climb = 134630013742019
+		}, ["Amazon Unboxed"] = {
+			Walk = 90478085024465,
+			Run = 134824450619865,
+			Jump = 121454505477205,
+			Fall = 94788218468396,
+			SwimIdle = 129126268464847,
+			Swim = 105962919001086,
+			Idle = 98281136301627,
+			Climb = 121145883950231
+		}, ["Vampire"] = {
+			Walk = 10921326949,
+			Run = 10921320299,
+			Jump = 10921322186,
+			Fall = 10921321317,
+			SwimIdle = 10921325443,
+			Swim = 10921324408,
+			Idle = 10921315373,
+			Climb = 10921314188
+		}, ["Ninja"] = {
+			Walk = 656121766,
+			Run = 656118852,
+			Jump = 656117878,
+			Fall = 656115606,
+			SwimIdle = 656121397,
+			Swim = 656119721,
+			Idle = 656117400,
+			Idle2 = 656118341,
+			Climb = 656114359
+		}, ["Robot"] = {
+			Walk = 616095330,
+			Run = 616091570,
+			Jump = 616090535,
+			Fall = 616087089,
+			SwimIdle = 616094091,
+			Swim = 616092998,
+			Idle = 616088211,
+			Idle2 = 616089559,
+			Climb = 616086039
+		}, ["Levitation"] = {
+			Walk = 616013216,
+			Run = 616010382,
+			Jump = 616008936,
+			Fall = 616005863,
+			SwimIdle = 616012453,
+			Swim = 616011509,
+			Idle = 616006778,
+			Idle2 = 616008087,
+			Climb = 616003713
+		}, ["Stylish"] = {
+			Walk = 616146177,
+			Run = 616140816,
+			Jump = 616139451,
+			Fall = 616134815,
+			SwimIdle = 616144772,
+			Swim = 616143378,
+			Idle = 616136790,
+			Idle2 = 616138447,
+			Climb = 616133594
+		}, ["Bubbly"] = {
+			Walk = 910034870,
+			Run = 910025107,
+			Jump = 910016857,
+			Fall = 910001910,
+			SwimIdle = 910030921,
+			Swim = 910028158,
+			Idle = 910004836,
+			Idle2 = 910009958,
+			Climb = 909997997
+		}, ["Cartoon"] = {
+			Walk = 742640026,
+			Run = 742638842,
+			Jump = 742637942,
+			Fall = 742637151,
+			SwimIdle = 742639812,
+			Swim = 742639220,
+			Idle = 742637544,
+			Idle2 = 742638445,
+			Climb = 742636889
+		} }
+
+	local DEFAULT_ANIMATIONS = {
+		Idle = 507766666, Idle2 = 507766951, Walk = 507777826,
+		Run = 507767714, Jump = 507765000, Climb = 507765644,
+		Fall = 507767968, Swim = 507784897, SwimIdle = 507785072,
+	}
+
+	local function clearAllAnimations()
+		local char = player.Character
+		if not char then
+			return
+		end
+
+		local hum = char:FindFirstChildOfClass("Humanoid")
+		if not hum then
+			return
+		end
+
+		local animator = hum:FindFirstChildOfClass("Animator")
+		local tracks = animator and animator:GetPlayingAnimationTracks() or hum:GetPlayingAnimationTracks()
+		for _, track in ipairs(tracks) do
+			track:Stop(0)
+			track:Destroy()
+		end
+
+		task.wait(0.1)
+	end
+
+	local animationApplying = false
+	local function applyCustomAnims(customData)
+		if not customData then
+			return
+		end
+
+		local char = player.Character
+		if not char then
+			return
+		end
+
+		animationApplying = true
+		clearAllAnimations()
+		local animate = char:FindFirstChild("Animate")
+		if not animate then
+			animationApplying = false
+			return
+		end
+
+		if not misAnimacionesOriginales then
+			local function getAnim(folderName, animName)
+				local folder = animate:FindFirstChild(folderName)
+				if folder then
+					local anim = folder:FindFirstChild(animName)
+					if anim and anim:IsA("Animation") then
+						local idStr = anim.AnimationId:match("%d+")
+						if idStr then
+							return tonumber(idStr)
+						end
+					end
+				end
+
+				return nil
+			end
+
+			misAnimacionesOriginales = {
+				Idle = getAnim("idle", "Animation1") or DEFAULT_ANIMATIONS.Idle,
+				Idle2 = getAnim("idle", "Animation2") or DEFAULT_ANIMATIONS.Idle2,
+				Walk = getAnim("walk", "WalkAnim") or DEFAULT_ANIMATIONS.Walk,
+				Run = getAnim("run", "RunAnim") or DEFAULT_ANIMATIONS.Run,
+				Jump = getAnim("jump", "JumpAnim") or DEFAULT_ANIMATIONS.Jump,
+				Climb = getAnim("climb", "ClimbAnim") or DEFAULT_ANIMATIONS.Climb,
+				Fall = getAnim("fall", "FallAnim") or DEFAULT_ANIMATIONS.Fall,
+				Swim = getAnim("swim", "Swim") or DEFAULT_ANIMATIONS.Swim,
+				SwimIdle = getAnim("swimidle", "SwimIdle") or DEFAULT_ANIMATIONS.SwimIdle
+			}
+		end
+
+		animate.Disabled = true
+		task.wait(0.1)
+		local function updateAnimation(folderName, animName, animId)
+			if not animId then
+				return
+			end
+
+			local folder = animate:FindFirstChild(folderName)
+			if folder then
+				local anim = folder:FindFirstChild(animName)
+				if anim and anim:IsA("Animation") then
+					anim.AnimationId = "rbxassetid://" .. tostring(animId)
+				end
+			end
+		end
+
+		updateAnimation("idle", "Animation1", customData.Idle)
+		updateAnimation("idle", "Animation2", customData.Idle2 or customData.Idle)
+		updateAnimation("walk", "WalkAnim", customData.Walk)
+		updateAnimation("run", "RunAnim", customData.Run)
+		updateAnimation("jump", "JumpAnim", customData.Jump)
+		updateAnimation("climb", "ClimbAnim", customData.Climb)
+		updateAnimation("fall", "FallAnim", customData.Fall)
+		updateAnimation("swim", "Swim", customData.Swim)
+		updateAnimation("swimidle", "SwimIdle", customData.SwimIdle or customData.Swim)
+		task.wait(0.1)
+		animate.Disabled = false
+		animationApplying = false
+	end
+
+	local nexvyrAnimationWorkerRunning = false
+	nexvyrStartAnimationWorker = function()
+		if nexvyrAnimationWorkerRunning or not animacionActualActiva then
+			return
+		end
+
+		nexvyrAnimationWorkerRunning = true
+		Session.Spawn(function()
+			while animacionActualActiva do
+				task.wait(0.2)
+				if not animacionActualActiva then
+					break
+				end
+
+				local char = player.Character
+				if not char then
+					continue
+				end
+
+				local hum = char:FindFirstChildOfClass("Humanoid")
+				if not hum then
+					continue
+				end
+
+				if hum.Health <= 0 then
+					continue
+				end
+
+				if hum.MoveDirection.Magnitude >= 0.1 then
+					continue
+				end
+
+				local animate = char:FindFirstChild("Animate")
+				if not animate then
+					continue
+				end
+
+				local walkIds = {}
+				local walkFolder = animate:FindFirstChild("walk")
+				local runFolder = animate:FindFirstChild("run")
+				if walkFolder then
+					for _, anim in ipairs(walkFolder:GetChildren()) do
+						if anim:IsA("Animation") then
+							table.insert(walkIds, anim.AnimationId)
+						end
+					end
+				end
+
+				if runFolder then
+					for _, anim in ipairs(runFolder:GetChildren()) do
+						if anim:IsA("Animation") then
+							table.insert(walkIds, anim.AnimationId)
+						end
+					end
+				end
+
+				if #walkIds == 0 then
+					continue
+				end
+
+				local animator = hum:FindFirstChildOfClass("Animator")
+				if animator then
+					for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+						if track.Animation and table.find(walkIds, track.Animation.AnimationId) then
+							track:Stop(0)
+						end
+					end
+				end
+			end
+
+			nexvyrAnimationWorkerRunning = false
+		end)
+	end
+
+	Session.Connect(player.CharacterAdded, function()
+		if animacionActualActiva then
+			Session.Spawn(function()
+				task.wait(0.8)
+				applyCustomAnims(animacionActualActiva)
+			end)
+		end
+	end)
+
+	local animList = { "None" }
+	for name, _ in pairs(animationData) do
+		table.insert(animList, name)
+	end
+
+	table.sort(animList)
+	Anims:Section({ Title = "Full packs", Icon = "folder" })
+	local selectedBundleCompleto = "None"
+	Anims:Dropdown({
+		Title = "Choose pack",
+		Values = animList,
+		Value = "None",
+		Callback = function(Value)
+			selectedBundleCompleto = Value
+		end
+	})
+
+	Anims:Button({
+		Title = "Apply full pack",
+		Callback = function()
+			if selectedBundleCompleto == "None" then
+				return
+			end
+
+			Session.Spawn(function()
+				animacionActualActiva = animationData[selectedBundleCompleto]
+				nexvyrStartAnimationWorker()
+				applyCustomAnims(animacionActualActiva)
+			end)
+		end
+	})
+
+	nexvyrRestoreRealAnims = function()
+		animacionActualActiva = nil
+		applyCustomAnims(misAnimacionesOriginales or DEFAULT_ANIMATIONS)
+	end
+
+	obscuraAnimCleanup = function()
+		if animacionActualActiva or animationApplying then nexvyrRestoreRealAnims() end
+	end
+
+	Anims:Button({
+		Title = "Restore default",
+		Callback = function() Session.Spawn(nexvyrRestoreRealAnims) end,
+	})
+
+	Anims:Section({ Title = "Animation mixer", Icon = "layers" })
+	local mixParts = {}
+	local mixFields = {
+		{ Key = "Idle", Title = "Idle", Fields = { "Idle", "Idle2" } },
+		{ Key = "Walk", Title = "Walk", Fields = { "Walk" } },
+		{ Key = "Run", Title = "Run", Fields = { "Run" } },
+		{ Key = "Jump", Title = "Jump", Fields = { "Jump" } },
+		{ Key = "Fall", Title = "Fall", Fields = { "Fall" } },
+		{ Key = "Climb", Title = "Climb", Fields = { "Climb" } },
+	}
+	for _, descriptor in ipairs(mixFields) do
+		local key = descriptor.Key
+		mixParts[key] = "None"
+		Anims:Dropdown({
+			Title = descriptor.Title,
+			Values = animList,
+			Value = "None",
+			Callback = function(value) mixParts[key] = value end,
+		})
+	end
+
+	Anims:Button({
+		Title = "Combine and apply",
+		Callback = function()
+			Session.Spawn(function()
+				local customMix = {}
+				for _, descriptor in ipairs(mixFields) do
+					local pack = animationData[mixParts[descriptor.Key]]
+					if pack then
+						for _, field in ipairs(descriptor.Fields) do customMix[field] = pack[field] end
+					end
+				end
+
+				local hasValues = false
+				for _, v in pairs(customMix) do
+					if v then
+						hasValues = true
+						break
+					end
+				end
+
+				if hasValues then
+					animacionActualActiva = customMix
+					nexvyrStartAnimationWorker()
+					applyCustomAnims(animacionActualActiva)
+				end
+			end)
+		end
+	})
 end
 
 local TEAM_COLOR = Color3.fromRGB(0, 255, 90)
@@ -2068,6 +2870,7 @@ task.spawn(function()
 	SetSpeed(false)
 	SetNoclip(false)
 	setInfiniteJump(false)
+	if obscuraAnimCleanup then pcall(obscuraAnimCleanup) end
 	for _, stop in ipairs(espStops) do
 		stop()
 	end
@@ -2086,4 +2889,31 @@ task.spawn(function()
 		localTime:Set(os.date("%I:%M:%S %p"))
 		task.wait(1)
 	end
+end)
+
+task.spawn(function()
+    task.wait(0.5)
+    local data = Persist.Data
+    Persist.Loading = true
+    if Persist.AutoSave and type(data) == "table" and type(data.Values) == "table" then
+        for _, key in ipairs(Persist.Order) do
+            local item = Persist.Items[key]
+            local value = data.Values[key]
+            if item and value ~= nil then
+                pcall(item.Set, value)
+            end
+        end
+    end
+    Persist.Loading = false
+    Persist.Ready = true
+    persistSave()
+    while not Window.Destroyed do
+        task.wait(1)
+        if Persist.Dirty and os.clock() - Persist.DirtyAt >= 0.75 then
+            persistSave()
+        end
+    end
+    if Persist.Dirty then
+        persistSave()
+    end
 end)
